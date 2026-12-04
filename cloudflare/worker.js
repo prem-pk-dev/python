@@ -145,7 +145,7 @@ input:focus,select:focus,textarea:focus,.panel input:focus,.panel select:focus,.
 #themeToggle:focus-visible{outline:2px solid var(--accent-cyan);outline-offset:2px}
 @media(prefers-reduced-motion:no-preference){.panel,.metriccard,.module-card,.topbar,.sidebar{transition:background-color .18s ease,border-color .18s ease,color .18s ease}}
 
-:root{color-scheme:dark;font-family:Inter,ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif;background:#06101f;color:#e8f2ff;--panel:#0d1c30;--panel2:#10243a;--line:#173a55;--cyan:#00d7e8;--muted:#9bb2ca;--blue:#1689ff}</style><script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script><style id="automation-studio-ui-fixes">
+:root{color-scheme:dark;font-family:Inter,ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif;background:#06101f;color:#e8f2ff;--panel:#0d1c30;--panel2:#10243a;--line:#173a55;--cyan:#00d7e8;--muted:#9bb2ca;--blue:#1689ff}</style><style id="automation-studio-ui-fixes">
 /* Automation Studio UI consistency and contrast patch */
 :root,[data-theme="dark"]{--icon-filter:invert(74%) sepia(56%) saturate(572%) hue-rotate(142deg) brightness(96%) contrast(91%)}
 [data-theme="light"]{
@@ -479,6 +479,32 @@ function safeFileName(value){return (value||'screenshot').toLowerCase().replace(
 function downloadBlob(blob,name){
  const href=URL.createObjectURL(blob),a=document.createElement('a');a.href=href;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(href),1500);
 }
+function crc32(bytes){
+ let crc=0xffffffff;
+ for(let i=0;i<bytes.length;i++){crc^=bytes[i];for(let bit=0;bit<8;bit++)crc=(crc>>>1)^((crc&1)?0xedb88320:0)}
+ return (crc^0xffffffff)>>>0;
+}
+async function createZipBlob(files){
+ const encoder=new TextEncoder(),localParts=[],centralParts=[];let offset=0;
+ if(files.length>65535)throw new Error('Too many screenshots for one ZIP archive.');
+ for(const file of files){
+  const name=encoder.encode(file.name),data=new Uint8Array(await file.blob.arrayBuffer());
+  if(data.length>0xffffffff||offset>0xffffffff)throw new Error('ZIP32 size limit exceeded; download fewer screenshots at once.');
+  const crc=crc32(data),local=new Uint8Array(30+name.length),lv=new DataView(local.buffer);
+  lv.setUint32(0,0x04034b50,true);lv.setUint16(4,20,true);lv.setUint16(6,0,true);lv.setUint16(8,0,true);
+  lv.setUint16(10,0,true);lv.setUint16(12,0,true);lv.setUint32(14,crc,true);lv.setUint32(18,data.length,true);lv.setUint32(22,data.length,true);
+  lv.setUint16(26,name.length,true);lv.setUint16(28,0,true);local.set(name,30);localParts.push(local,data);
+  const central=new Uint8Array(46+name.length),cv=new DataView(central.buffer);
+  cv.setUint32(0,0x02014b50,true);cv.setUint16(4,20,true);cv.setUint16(6,20,true);cv.setUint16(8,0,true);cv.setUint16(10,0,true);
+  cv.setUint16(12,0,true);cv.setUint16(14,0,true);cv.setUint32(16,crc,true);cv.setUint32(20,data.length,true);cv.setUint32(24,data.length,true);
+  cv.setUint16(28,name.length,true);cv.setUint16(30,0,true);cv.setUint16(32,0,true);cv.setUint16(34,0,true);cv.setUint16(36,0,true);
+  cv.setUint32(38,0,true);cv.setUint32(42,offset,true);central.set(name,46);centralParts.push(central);offset+=local.length+data.length;
+ }
+ const centralSize=centralParts.reduce((sum,part)=>sum+part.length,0),end=new Uint8Array(22),ev=new DataView(end.buffer);
+ ev.setUint32(0,0x06054b50,true);ev.setUint16(4,0,true);ev.setUint16(6,0,true);ev.setUint16(8,files.length,true);ev.setUint16(10,files.length,true);
+ ev.setUint32(12,centralSize,true);ev.setUint32(16,offset,true);ev.setUint16(20,0,true);
+ return new Blob([...localParts,...centralParts,end],{type:'application/zip'});
+}
 function renderShotFilters(){
  const device=$('filterDevice').value,mode=$('filterMode').value;
  const visible=liveShots.filter(x=>(device==='all'||x.device===device)&&(mode==='all'||x.mode===mode));
@@ -572,11 +598,10 @@ $('clearCrawlBtn').onclick=()=>{
 };
 $('downloadAllBtn').onclick=async()=>{
  if(!liveShots.length)return;
- if(!window.JSZip){addCrawlLog('ZIP library is unavailable; use individual downloads.','error');return}
  const b=$('downloadAllBtn');b.disabled=true;b.textContent='Packing ZIP…';
- try{const zip=new JSZip();for(const shot of liveShots)zip.file(shot.filename,shot.blob);const blob=await zip.generateAsync({type:'blob',compression:'STORE'});downloadBlob(blob,'visual-crawl-'+(activeCrawlId||'session')+'.zip');addCrawlLog('Created client-side ZIP from '+liveShots.length+' in-memory screenshots.','success')}
+ try{const blob=await createZipBlob(liveShots.map(shot=>({name:shot.filename,blob:shot.blob})));downloadBlob(blob,'visual-crawl-'+(activeCrawlId||'session')+'.zip');addCrawlLog('Created client-side ZIP from '+liveShots.length+' in-memory screenshots.','success')}
  catch(e){addCrawlLog('ZIP creation failed: '+e.message,'error')}
- finally{b.disabled=false;b.innerHTML='<svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 17v4h16v-4"/></svg>Download All (.zip)'}
+ finally{b.disabled=!liveShots.length;b.innerHTML='<svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 17v4h16v-4"/></svg>Download All (.zip)'}
 };
 async function startLiveCrawl(){
  const b=$('crawlBtn');b.disabled=true;releaseCrawlMemory();liveDone=0;livePageTotal=Math.max(1,Number($('crawlPages').value)||1);
