@@ -229,6 +229,42 @@ async def request_guard(route):
         await route.abort("blockedbyclient")
 
 
+async def scroll_page_for_full_capture(page, max_steps=120):
+    """Visit the full document in bounded increments so lazy-loaded content renders."""
+    try:
+        await page.evaluate("window.scrollTo(0, 0)")
+        await page.wait_for_timeout(150)
+        stable_height = 0
+        stable_rounds = 0
+        for _ in range(max_steps):
+            metrics = await page.evaluate("""() => {
+                const step = Math.max(300, Math.floor(window.innerHeight * 0.8));
+                window.scrollBy(0, step);
+                return {y: window.scrollY, height: document.documentElement.scrollHeight,
+                        viewport: window.innerHeight};
+            }""")
+            await page.wait_for_timeout(220)
+            if metrics["y"] + metrics["viewport"] >= metrics["height"] - 4:
+                current_height = await page.evaluate("document.documentElement.scrollHeight")
+                if current_height == stable_height:
+                    stable_rounds += 1
+                else:
+                    stable_height = current_height
+                    stable_rounds = 0
+                if stable_rounds >= 3:
+                    break
+        await page.evaluate("""async () => {
+            const images = [...document.images];
+            await Promise.race([
+                Promise.all(images.map(img => img.decode().catch(() => {}))),
+                new Promise(resolve => setTimeout(resolve, 3000))
+            ]);
+        }""")
+    finally:
+        await page.evaluate("window.scrollTo(0, 0)")
+        await page.wait_for_timeout(350)
+
+
 async def capture_screenshot(client, crawl_id, page, url, page_number, device, mode, ui_status):
     try:
         raw = await page.screenshot(
@@ -356,6 +392,8 @@ async def main():
                         for device in selected:
                             await page.set_viewport_size(DEVICES[device])
                             await page.wait_for_timeout(250)
+                            if args.screenshot_mode in ("full_page", "both"):
+                                await scroll_page_for_full_capture(page)
                             device_metrics = await page.evaluate("""() => ({
                               broken_images: [...document.images].filter(i => i.complete && i.naturalWidth === 0).length,
                               horizontal_overflow: document.documentElement.scrollWidth > innerWidth,
