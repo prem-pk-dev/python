@@ -371,6 +371,7 @@ async def capture_screenshot(client, crawl_id, page, url, page_number, device, m
 async def collect_full_page_audit(
     page, url, phase, selected_devices, response, started,
     console_errors, page_errors, failed_network_responses,
+    console_error_total, page_error_total, failed_network_total,
     total_page_bytes, heavy_images, auto_clicked_controls=0,
 ):
     """Collect a full in-memory audit snapshot for one page state and its viewports."""
@@ -497,13 +498,13 @@ async def collect_full_page_audit(
         "heavy_images": heavy_images[:30],
         "heavy_image_count": len(heavy_images),
         "console_errors": console_errors[:40],
-        "console_error_count": len(console_errors),
+        "console_error_count": console_error_total[0],
         "page_errors": page_errors[:40],
-        "page_error_count": len(page_errors),
+        "page_error_count": page_error_total[0],
         "failed_network_responses": failed_network_responses[:100],
-        "failed_network_response_count": len(failed_network_responses),
+        "failed_network_response_count": failed_network_total[0],
         "broken_assets": failed_network_responses[:50],
-        "broken_asset_count": len(failed_network_responses),
+        "broken_asset_count": failed_network_total[0],
         "auto_clicked_controls": auto_clicked_controls,
         "viewport_checks": viewport_checks,
         "devices": viewport_checks,
@@ -594,11 +595,25 @@ async def main():
                     console_errors = []
                     page_errors = []
                     failed_network_responses = []
+                    console_error_total = [0]
+                    page_error_total = [0]
+                    failed_network_total = [0]
                     heavy_images = []
                     total_page_bytes = 0
                     response_tasks = set()
-                    page.on("console", lambda message: console_errors.append(message.text[:500]) if message.type == "error" and len(console_errors) < 40 else None)
-                    page.on("pageerror", lambda error: page_errors.append(str(error)[:500]) if len(page_errors) < 40 else None)
+                    def record_console_error(message):
+                        if message.type == "error":
+                            console_error_total[0] += 1
+                            if len(console_errors) < 40:
+                                console_errors.append(message.text[:500])
+
+                    def record_page_error(error):
+                        page_error_total[0] += 1
+                        if len(page_errors) < 40:
+                            page_errors.append(str(error)[:500])
+
+                    page.on("console", record_console_error)
+                    page.on("pageerror", record_page_error)
 
                     async def inspect_response(asset_response):
                         nonlocal total_page_bytes
@@ -609,6 +624,8 @@ async def main():
                             resource_type = asset_response.request.resource_type
                             if resource_type == "image" and size > 500 * 1024 and len(heavy_images) < 30:
                                 heavy_images.append({"url": asset_response.url, "bytes": size})
+                            if asset_response.status >= 400:
+                                failed_network_total[0] += 1
                             if asset_response.status >= 400 and len(failed_network_responses) < 100:
                                 failed_network_responses.append({
                                     "url": asset_response.url, "status": asset_response.status,
@@ -656,6 +673,7 @@ async def main():
                         baseline_audit = await collect_full_page_audit(
                             page, url, "page_load", selected, response, started,
                             console_errors, page_errors, failed_network_responses,
+                            console_error_total, page_error_total, failed_network_total,
                             total_page_bytes, heavy_images,
                         )
                         await emit(
@@ -678,6 +696,7 @@ async def main():
                         post_click_audit = await collect_full_page_audit(
                             page, url, "post_click", selected, response, started,
                             console_errors, page_errors, failed_network_responses,
+                            console_error_total, page_error_total, failed_network_total,
                             total_page_bytes, heavy_images, clicked_count,
                         )
                         await emit(
