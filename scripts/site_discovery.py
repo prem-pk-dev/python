@@ -53,7 +53,7 @@ AUTO_CLICK_BLOCKLIST = (
     "pay", "checkout", "submit", "unsubscribe", "buy", "purchase",
     "place order", "order now", "book now", "login", "log in", "sign in",
     "register", "password", "billing", "payment", "transfer", "cancel",
-    "confirm", "accept all", "allow all", "agree to all",
+    "confirm", "ok", "yes", "continue", "next", "accept all", "allow all", "agree to all",
 )
 
 
@@ -62,7 +62,7 @@ def is_safe_interactive_label(label, element_type="button", input_type="", in_fo
     import re
     if in_form or (element_type == "button" and input_type in ("submit", "reset", "image")):
         return False
-    normalized = re.sub(r"\\s+", " ", str(label or "").lower()).strip()
+    normalized = re.sub(r"\s+", " ", str(label or "").lower()).strip()
     if not normalized:
         return False
     return not any(re.search(r"(?<![a-z])" + re.escape(word) + r"(?![a-z])", normalized)
