@@ -275,9 +275,10 @@ async def auto_click_safe_controls(page, client, crawl_id, url, page_number, roo
     try:
         count = min(await controls.count(), 60)
     except Exception:
-        return 0, []
+        return 0, [], []
     clicked = 0
     navigated_urls = []
+    clicked_actions = []
     for index in range(count):
         if clicked >= max_clicks or page.is_closed():
             break
@@ -313,6 +314,7 @@ async def auto_click_safe_controls(page, client, crawl_id, url, page_number, roo
             )
             await control.click(timeout=2500, no_wait_after=True)
             clicked += 1
+            clicked_actions.append({"label": details["label"][:120], "role": details["role"] or details["tag"], "url_before": before_url})
             await page.wait_for_timeout(180)
             if page.is_closed():
                 break
@@ -340,7 +342,7 @@ async def auto_click_safe_controls(page, client, crawl_id, url, page_number, roo
             message=f"Safe auto-clicker completed: {clicked} control(s) clicked on this page.",
             url=url, page=page_number,
         )
-    return clicked, navigated_urls
+    return clicked, navigated_urls, clicked_actions
 
 
 async def dismiss_native_dialog(dialog):
@@ -372,7 +374,7 @@ async def collect_full_page_audit(
     page, url, phase, selected_devices, response, started,
     console_errors, page_errors, failed_network_responses,
     console_error_total, page_error_total, failed_network_total,
-    total_page_bytes, heavy_images, auto_clicked_controls=0,
+    total_page_bytes, heavy_images, auto_clicked_actions=None,
 ):
     """Collect a full in-memory audit snapshot for one page state and its viewports."""
     await scroll_page_for_full_capture(page, max_steps=40)
@@ -505,7 +507,8 @@ async def collect_full_page_audit(
         "failed_network_response_count": failed_network_total[0],
         "broken_assets": failed_network_responses[:50],
         "broken_asset_count": failed_network_total[0],
-        "auto_clicked_controls": auto_clicked_controls,
+        "auto_clicked_controls": len(auto_clicked_actions or []),
+        "auto_clicked_actions": auto_clicked_actions or [],
         "viewport_checks": viewport_checks,
         "devices": viewport_checks,
         "horizontal_overflow": any(item["horizontal_overflow"] for item in viewport_checks.values()),
@@ -681,7 +684,7 @@ async def main():
                             checks=baseline_audit,
                             message=f"Full audit · page load state · {url}",
                         )
-                        clicked_count, clicked_navigation_urls = await auto_click_safe_controls(
+                        clicked_count, clicked_navigation_urls, clicked_actions = await auto_click_safe_controls(
                             page, client, crawl_id, url, page_number, root_origin
                         )
                         for clicked_url in clicked_navigation_urls:
@@ -697,7 +700,7 @@ async def main():
                             page, url, "post_click", selected, response, started,
                             console_errors, page_errors, failed_network_responses,
                             console_error_total, page_error_total, failed_network_total,
-                            total_page_bytes, heavy_images, clicked_count,
+                            total_page_bytes, heavy_images, clicked_actions,
                         )
                         await emit(
                             client, crawl_id, "ui_checks", url=url, page=page_number,
