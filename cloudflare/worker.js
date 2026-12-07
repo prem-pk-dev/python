@@ -370,6 +370,7 @@ function buildAuditReport(crawlStatus='completed'){
   score-=seoChecks.meta_description_present?0:4;
   score-=seoChecks.h1_present?0:3;
   score-=Math.min(8,seoChecks.images_missing_alt);
+  if(!audits.length)score=0;
   score=Math.max(0,Math.round(score));
   return {page_number:record.page_number||latest.page_number||index+1,url,status,http_status:status,load_time_ms:latest.load_time_ms??null,console_errors:consoleErrors,page_errors:pageErrors,network_errors:networkErrors,network_error_details:latest.failed_network_responses||latest.broken_assets||[],desktop:{horizontal_overflow:!!desktop.horizontal_overflow,broken_images:Number(desktop.broken_images)||0,clipped:Number(desktop.layout_warnings?.clipped_count)||0,overlaps:Number(desktop.layout_warnings?.overlapping_count)||0},mobile:{horizontal_overflow:!!mobile.horizontal_overflow,broken_images:Number(mobile.broken_images)||0,clipped:Number(mobile.layout_warnings?.clipped_count)||0,overlaps:Number(mobile.layout_warnings?.overlapping_count)||0},ui:{overflow_devices:overflowDevices,broken_images:brokenImages,clipped,overlaps},seo:seoChecks,seo_details:seo,console_error_messages:latest.console_errors||[],page_error_messages:latest.page_errors||[],safe_clicks:clicks.length,clicked_actions:clicks,screenshot_references:pageShots,audit_phases:audits.map(x=>x.audit_phase||'audit'),health_score:score,error:record.error||null,audit_snapshots:audits};
  });
