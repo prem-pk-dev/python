@@ -319,6 +319,7 @@ async def auto_click_safe_controls(page, client, crawl_id, url, page_number, roo
             if page.is_closed():
                 break
             after_url = normalize_url(page.url)
+            clicked_actions[-1]["url_after"] = after_url
             if after_url != before_url:
                 if same_origin_http_url(after_url, root_url):
                     navigated_urls.append(after_url)
