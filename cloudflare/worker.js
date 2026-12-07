@@ -437,7 +437,7 @@ function releaseCrawlMemory(){
  if(stageObjectUrl){URL.revokeObjectURL(stageObjectUrl);stageObjectUrl=null}
  $('liveFrame').removeAttribute('src');$('liveLightbox').classList.remove('open');$('lightboxImage').removeAttribute('src');$('liveGallery').innerHTML='<div id="liveEmpty">Screenshots will appear here as the live crawl runs.</div>';
  $('shotCount').textContent='(0)';$('downloadAllBtn').disabled=true;
- discoveredUrls=[];urlStates={};selectedUrlIndex=0;autoFollowUrls=true;qaResultsByUrl={};latestQaResult=null;
+ discoveredUrls=[];urlStates={};selectedUrlIndex=0;autoFollowUrls=true;qaResultsByUrl={};latestQaResult=null;$('qaJsonBtn').disabled=$('qaCsvBtn').disabled=$('qaMdBtn').disabled=$('qaPrintBtn').disabled=true;
  $('urlCount').textContent='(0)';$('urlDiscoveryMeta').textContent='URLs discovered from sitemap and same-site links will appear here.';
  $('urlInventory').innerHTML='<div id="urlInventoryEmpty" class="muted">Start a crawl to discover public URLs.</div>';
  renderPageNavigator();
