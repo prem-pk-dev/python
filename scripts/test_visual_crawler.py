@@ -2,6 +2,7 @@ import unittest
 
 from scripts.site_discovery import (parse_sitemap_document, same_site_http_url,
                                     same_origin_http_url, is_safe_interactive_label)
+from scripts.visual_crawler import audit_ui_status
 
 
 class SitemapDiscoveryTests(unittest.TestCase):
