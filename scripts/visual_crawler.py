@@ -13,7 +13,8 @@ import time
 import gzip
 from urllib.parse import urljoin
 from urllib.robotparser import RobotFileParser
-from site_discovery import parse_sitemap_document, same_site_http_url
+from site_discovery import parse_sitemap_document, same_origin_http_url, is_safe_interactive_label
+from audit_helpers import audit_ui_status
 from collections import deque
 from urllib.parse import urldefrag, urlparse, urlunparse
 
@@ -90,7 +91,7 @@ async def discover_sitemap_urls(client, start_url, limit):
         if sitemap_url in visited_sitemaps:
             continue
         visited_sitemaps.add(sitemap_url)
-        if not same_site_http_url(sitemap_url, root.hostname):
+        if not same_origin_http_url(sitemap_url, start_url):
             continue
         try:
             await validate_public_url(sitemap_url)
@@ -99,15 +100,17 @@ async def discover_sitemap_urls(client, start_url, limit):
             if status < 200 or status >= 300:
                 continue
             kind, locations = parse_sitemap_document(xml_text)
+            if not same_origin_http_url(final_url, start_url):
+                raise ValueError("Sitemap redirected outside the entry origin.")
             if kind == "index":
                 for location in locations:
                     child = urljoin(final_url, location)
-                    if same_site_http_url(child, root.hostname) and child not in visited_sitemaps and len(sitemap_queue) < MAX_SITEMAP_FILES:
+                    if same_origin_http_url(child, start_url) and child not in visited_sitemaps and len(sitemap_queue) < MAX_SITEMAP_FILES:
                         sitemap_queue.append(child)
             elif kind == "urlset":
                 for location in locations:
                     candidate = normalize_url(urljoin(final_url, location))
-                    if not same_site_http_url(candidate, root.hostname) or candidate in found_set:
+                    if not same_origin_http_url(candidate, start_url) or candidate in found_set:
                         continue
                     if not robots_parser.can_fetch("*", candidate) and robots_status and 200 <= robots_status < 300:
                         continue
@@ -265,6 +268,92 @@ async def scroll_page_for_full_capture(page, max_steps=120):
         await page.wait_for_timeout(350)
 
 
+async def auto_click_safe_controls(page, client, crawl_id, url, page_number, root_url, max_clicks=24):
+    """Click a bounded set of visible, non-form UI controls; never submit or leave origin."""
+    selector = "button,[role='tab'],input[type='checkbox'],input[type='radio'],[role='switch'],[aria-pressed]"
+    controls = page.locator(selector)
+    try:
+        count = min(await controls.count(), 60)
+    except Exception:
+        return 0, [], []
+    clicked = 0
+    navigated_urls = []
+    clicked_actions = []
+    for index in range(count):
+        if clicked >= max_clicks or page.is_closed():
+            break
+        control = controls.nth(index)
+        try:
+            details = await control.evaluate("""el => {
+                const style = getComputedStyle(el), rect = el.getBoundingClientRect();
+                const visible = !!(rect.width && rect.height) && style.display !== 'none' &&
+                    style.visibility !== 'hidden' && Number(style.opacity || 1) > 0 &&
+                    rect.bottom > 0 && rect.right > 0 && rect.top < innerHeight && rect.left < innerWidth;
+                return {
+                    visible, disabled: !!el.disabled || el.getAttribute('aria-disabled') === 'true',
+                    type: (el.getAttribute('type') || '').toLowerCase(),
+                    tag: el.tagName.toLowerCase(), role: el.getAttribute('role') || '',
+                    inForm: !!el.closest('form'),
+                    label: [el.getAttribute('aria-label'), el.getAttribute('title'),
+                        el.labels ? [...el.labels].map(label => label.innerText).join(' ') : '',
+                        (el.getAttribute('aria-labelledby') || '').trim().split(' ').map(id => document.getElementById(id)?.innerText || '').join(' '),
+                        el.innerText, el.value, el.getAttribute('name')].filter(Boolean).join(' ').trim()
+                };
+            }""")
+            if not details["visible"] or details["disabled"]:
+                continue
+            if not is_safe_interactive_label(
+                details["label"], details["tag"], details["type"], details["inForm"]
+            ):
+                continue
+            before_url = normalize_url(page.url)
+            await emit(
+                client, crawl_id, "log", level="info",
+                message=f"Safe auto-click {clicked + 1}: {details['label'][:90]}",
+                url=url, page=page_number,
+            )
+            await control.click(timeout=2500, no_wait_after=True)
+            clicked += 1
+            clicked_actions.append({"label": details["label"][:120], "role": details["role"] or details["tag"], "url_before": before_url})
+            await page.wait_for_timeout(180)
+            if page.is_closed():
+                break
+            after_url = normalize_url(page.url)
+            clicked_actions[-1]["url_after"] = after_url
+            if after_url != before_url:
+                if same_origin_http_url(after_url, root_url):
+                    navigated_urls.append(after_url)
+                # Return to the page under inspection; the navigated URL remains queued for its own pass.
+                await page.goto(before_url, wait_until="domcontentloaded", timeout=12000)
+        except Exception as exc:
+            await emit(
+                client, crawl_id, "log", level="warning",
+                message=f"Safe auto-click skipped control {index + 1}: {str(exc)[:150]}",
+                url=url, page=page_number,
+            )
+    if not page.is_closed():
+        try:
+            await page.evaluate("window.scrollTo(0, 0)")
+            await page.wait_for_timeout(120)
+        except Exception:
+            pass
+    if clicked:
+        await emit(
+            client, crawl_id, "log", level="success",
+            message=f"Safe auto-clicker completed: {clicked} control(s) clicked on this page.",
+            url=url, page=page_number,
+        )
+    return clicked, navigated_urls, clicked_actions
+
+
+async def dismiss_native_dialog(dialog):
+    """Dismiss JavaScript alert/confirm/prompt dialogs so they cannot stall the runner."""
+    try:
+        await dialog.dismiss()
+    except Exception:
+        pass
+
+
 async def capture_screenshot(client, crawl_id, page, url, page_number, device, mode, ui_status):
     try:
         raw = await page.screenshot(
@@ -280,6 +369,155 @@ async def capture_screenshot(client, crawl_id, page, url, page_number, device, m
         )
     except Exception as exc:
         await emit(client, crawl_id, "log", level="error", message=f"{device} {mode} screenshot skipped: {str(exc)[:240]}")
+
+
+async def collect_full_page_audit(
+    page, url, phase, selected_devices, response, started,
+    console_errors, page_errors, failed_network_responses,
+    console_error_total, page_error_total, failed_network_total,
+    total_page_bytes, heavy_images, auto_clicked_actions=None,
+):
+    """Collect a full in-memory audit snapshot for one page state and its viewports."""
+    await scroll_page_for_full_capture(page, max_steps=40)
+    viewport_names = list(dict.fromkeys(["Desktop", "Mobile", *selected_devices]))
+    viewport_checks = {}
+    for device in viewport_names:
+        await page.set_viewport_size(DEVICES[device])
+        await page.wait_for_timeout(180)
+        viewport_checks[device] = await page.evaluate("""() => {
+            const visible = el => {
+                const style = getComputedStyle(el), r = el.getBoundingClientRect();
+                return r.width > 1 && r.height > 1 && style.display !== 'none' &&
+                    style.visibility !== 'hidden' && Number(style.opacity || 1) > 0 &&
+                    r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth;
+            };
+            const rectOf = el => {
+                const r = el.getBoundingClientRect();
+                return {left:r.left, top:r.top, right:r.right, bottom:r.bottom,
+                        width:r.width, height:r.height};
+            };
+            const images = [...document.images];
+            const brokenImages = images.filter(img => !img.complete || img.naturalWidth === 0);
+            const clippingWarnings = [];
+            const overlapWarnings = [];
+            const candidates = [...document.querySelectorAll(
+                'button,a[href],input,select,textarea,[role="button"],[role="tab"],h1,h2,h3,img,[role="dialog"]'
+            )].filter(visible).slice(0, 100);
+            for (const el of candidates) {
+                const r = rectOf(el);
+                let parent = el.parentElement;
+                while (parent && parent !== document.body && parent !== document.documentElement) {
+                    const style = getComputedStyle(parent);
+                    const pr = parent.getBoundingClientRect();
+                    const clipsX = ['hidden','clip','auto','scroll'].includes(style.overflowX);
+                    const clipsY = ['hidden','clip','auto','scroll'].includes(style.overflowY);
+                    const clippedX = clipsX && (r.left < pr.left - 2 || r.right > pr.right + 2);
+                    const clippedY = clipsY && (r.top < pr.top - 2 || r.bottom > pr.bottom + 2);
+                    if (clippedX || clippedY) {
+                        clippingWarnings.push({
+                            element: el.tagName.toLowerCase(),
+                            label: (el.innerText || el.getAttribute('aria-label') || el.getAttribute('alt') || '').trim().slice(0, 100),
+                            clipped_by: parent.tagName.toLowerCase() + (parent.id ? '#'+parent.id : ''),
+                            axes: [clippedX ? 'horizontal' : '', clippedY ? 'vertical' : ''].filter(Boolean)
+                        });
+                        break;
+                    }
+                    parent = parent.parentElement;
+                }
+                if (clippingWarnings.length >= 25) break;
+            }
+            for (let i=0; i<candidates.length && overlapWarnings.length<25; i++) {
+                const a=candidates[i], ar=rectOf(a), aa=ar.width*ar.height;
+                if (aa < 900) continue;
+                for (let j=i+1; j<candidates.length && overlapWarnings.length<25; j++) {
+                    const b=candidates[j];
+                    if (a.contains(b) || b.contains(a)) continue;
+                    const br=rectOf(b), ba=br.width*br.height;
+                    if (ba < 900) continue;
+                    const iw=Math.max(0,Math.min(ar.right,br.right)-Math.max(ar.left,br.left));
+                    const ih=Math.max(0,Math.min(ar.bottom,br.bottom)-Math.max(ar.top,br.top));
+                    const intersection=iw*ih;
+                    if (intersection/Math.min(aa,ba) < 0.30) continue;
+                    overlapWarnings.push({
+                        first: a.tagName.toLowerCase() + (a.id ? '#'+a.id : ''),
+                        second: b.tagName.toLowerCase() + (b.id ? '#'+b.id : ''),
+                        overlap_percent: Math.round(intersection/Math.min(aa,ba)*100)
+                    });
+                }
+            }
+            const title=document.querySelector('title')?.textContent?.trim() || '';
+            const description=document.querySelector('meta[name="description"]')?.content?.trim() || '';
+            const headings=[...document.querySelectorAll('h1')].map(h=>h.innerText.trim()).filter(Boolean);
+            const missingAlt=images.filter(img=>!img.hasAttribute('alt') || !img.getAttribute('alt').trim());
+            return {
+                viewport_width: innerWidth,
+                document_width: document.documentElement.scrollWidth,
+                horizontal_overflow: document.documentElement.scrollWidth > innerWidth,
+                broken_images: brokenImages.length,
+                broken_image_urls: brokenImages.slice(0,50).map(img=>img.currentSrc || img.src || ''),
+                layout_warnings: {
+                    clipped: clippingWarnings,
+                    overlapping: overlapWarnings,
+                    clipped_count: clippingWarnings.length,
+                    overlapping_count: overlapWarnings.length
+                },
+                seo: {
+                    title_present: !!title,
+                    title,
+                    meta_description_present: !!description,
+                    meta_description: description,
+                    h1_present: headings.length > 0,
+                    h1_count: headings.length,
+                    h1_text: headings.slice(0,10),
+                    images_missing_alt: missingAlt.length,
+                    missing_alt_images: missingAlt.slice(0,50).map(img=>img.currentSrc || img.src || '')
+                }
+            };
+        }""")
+    await page.set_viewport_size(DEVICES["Desktop"])
+    nav_timing = await page.evaluate("""() => {
+        const n=performance.getEntriesByType('navigation')[0];
+        return n ? Math.round(n.loadEventEnd || n.domContentLoadedEventEnd || performance.now())
+                 : Math.round(performance.now());
+    }""")
+    primary = viewport_checks["Desktop"]
+    all_layout = {
+        "clipped": [dict(device=name, **item) for name, metrics in viewport_checks.items()
+                    for item in metrics["layout_warnings"]["clipped"]],
+        "overlapping": [dict(device=name, **item) for name, metrics in viewport_checks.items()
+                        for item in metrics["layout_warnings"]["overlapping"]],
+    }
+    all_layout["clipped_count"] = len(all_layout["clipped"])
+    all_layout["overlapping_count"] = len(all_layout["overlapping"])
+    return {
+        "url": url,
+        "audit_phase": phase,
+        "http_status": response.status if response else None,
+        "http_ok": bool(response and 200 <= response.status < 400),
+        "load_time_ms": nav_timing,
+        "elapsed_since_navigation_ms": round((time.perf_counter() - started) * 1000),
+        "total_page_bytes": total_page_bytes,
+        "total_page_size_kb": round(total_page_bytes / 1024, 1),
+        "heavy_images": heavy_images[:30],
+        "heavy_image_count": len(heavy_images),
+        "console_errors": console_errors[:40],
+        "console_error_count": console_error_total[0],
+        "page_errors": page_errors[:40],
+        "page_error_count": page_error_total[0],
+        "failed_network_responses": failed_network_responses[:100],
+        "failed_network_response_count": failed_network_total[0],
+        "broken_assets": failed_network_responses[:50],
+        "broken_asset_count": failed_network_total[0],
+        "auto_clicked_controls": len(auto_clicked_actions or []),
+        "auto_clicked_actions": auto_clicked_actions or [],
+        "viewport_checks": viewport_checks,
+        "devices": viewport_checks,
+        "horizontal_overflow": any(item["horizontal_overflow"] for item in viewport_checks.values()),
+        "broken_images": max((item["broken_images"] for item in viewport_checks.values()), default=0),
+        "layout_warnings": all_layout,
+        "seo": primary["seo"],
+    }
+
 
 
 async def main():
@@ -305,16 +543,41 @@ async def main():
         sitemap_urls, discovery_meta, robots_parser = await discover_sitemap_urls(client, start_url, max(0, limit - 1))
         if discovery_meta["robots_status"] and 200 <= discovery_meta["robots_status"] < 300 and not robots_parser.can_fetch("*", start_url):
             raise ValueError("The requested start URL is disallowed by the site's robots.txt rules.")
+        # Crawl the entry point first. Sitemap candidates are interleaved with links found
+        # on visited pages so one large sitemap cannot crowd out same-origin navigation.
         queue = deque([start_url])
-        for candidate in sitemap_urls:
-            if candidate != start_url and candidate not in queue:
-                queue.append(candidate)
-        discovered_urls = list(dict.fromkeys([start_url, *sitemap_urls]))[:limit]
-        discovered_set = set(discovered_urls)
+        sitemap_queue = deque(url for url in sitemap_urls if url != start_url)
+        discovered_urls = [start_url]
+        discovered_set = {start_url}
+        root_origin = start_url
         await emit(client, crawl_id, "url_inventory", urls=discovered_urls, total=len(discovered_urls),
-                   truncated=discovery_meta["sitemaps_truncated"] or discovery_meta["url_limit_reached"], sources=["robots.txt", "sitemap.xml", "internal links"],
-                   discovery=discovery_meta, message=f"URL discovery seeded {len(discovered_urls)} same-site URLs")
+                   truncated=bool(sitemap_queue), sources=["robots.txt", "sitemap.xml", "same-origin links"],
+                   discovery=discovery_meta, message="URL discovery started from the entered website")
         seen = set()
+
+        async def enqueue_discovered(candidate, source):
+            try:
+                candidate = normalize_url(urljoin(start_url, candidate))
+                if not same_origin_http_url(candidate, root_origin):
+                    return False
+                if candidate in discovered_set or len(discovered_urls) >= limit:
+                    return False
+                if not robots_parser.can_fetch("*", candidate):
+                    return False
+                await validate_public_url(candidate)
+                discovered_set.add(candidate)
+                discovered_urls.append(candidate)
+                queue.append(candidate)
+                await emit(client, crawl_id, "url_inventory", urls=discovered_urls,
+                           total=len(discovered_urls), truncated=bool(sitemap_queue) or len(discovered_urls) >= limit,
+                           sources=["robots.txt", "sitemap.xml", "same-origin links"],
+                           discovery=discovery_meta,
+                           message=f"Discovered {len(discovered_urls)}/{limit} URLs ({source})")
+                return True
+            except Exception as exc:
+                await emit(client, crawl_id, "log", level="warning",
+                           message=f"Skipped discovered URL: {str(exc)[:150]}")
+                return False
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(headless=True)
             try:
@@ -326,13 +589,36 @@ async def main():
                     seen.add(url)
                     page_number = len(records) + 1
                     page = await browser.new_page(viewport=DEVICES["Desktop"])
-                    await page.route("**/*", request_guard)
+                    async def same_origin_request_guard(route):
+                        request = route.request
+                        if request.is_navigation_request() and not same_origin_http_url(request.url, root_origin):
+                            await route.abort("blockedbyclient")
+                            return
+                        await request_guard(route)
+                    await page.route("**/*", same_origin_request_guard)
                     console_errors = []
-                    asset_failures = []
+                    page_errors = []
+                    failed_network_responses = []
+                    console_error_total = [0]
+                    page_error_total = [0]
+                    failed_network_total = [0]
                     heavy_images = []
                     total_page_bytes = 0
-                    page.on("console", lambda message: console_errors.append(message.text[:240]) if message.type == "error" and len(console_errors) < 40 else None)
-                    page.on("pageerror", lambda error: console_errors.append(str(error)[:240]) if len(console_errors) < 40 else None)
+                    response_tasks = set()
+                    def record_console_error(message):
+                        if message.type == "error":
+                            console_error_total[0] += 1
+                            if len(console_errors) < 40:
+                                console_errors.append(message.text[:500])
+
+                    def record_page_error(error):
+                        page_error_total[0] += 1
+                        if len(page_errors) < 40:
+                            page_errors.append(str(error)[:500])
+
+                    page.on("console", record_console_error)
+                    page.on("pageerror", record_page_error)
+
                     async def inspect_response(asset_response):
                         nonlocal total_page_bytes
                         try:
@@ -342,11 +628,35 @@ async def main():
                             resource_type = asset_response.request.resource_type
                             if resource_type == "image" and size > 500 * 1024 and len(heavy_images) < 30:
                                 heavy_images.append({"url": asset_response.url, "bytes": size})
-                            if asset_response.status >= 400 and len(asset_failures) < 50:
-                                asset_failures.append({"url": asset_response.url, "status": asset_response.status, "resource_type": resource_type})
+                            if asset_response.status >= 400:
+                                failed_network_total[0] += 1
+                            if asset_response.status >= 400 and len(failed_network_responses) < 100:
+                                failed_network_responses.append({
+                                    "url": asset_response.url, "status": asset_response.status,
+                                    "resource_type": resource_type,
+                                })
                         except Exception:
                             pass
-                    page.on("response", lambda response: asyncio.create_task(inspect_response(response)))
+
+                    def schedule_response_inspection(asset_response):
+                        task = asyncio.create_task(inspect_response(asset_response))
+                        response_tasks.add(task)
+                        task.add_done_callback(response_tasks.discard)
+
+                    async def flush_response_inspections():
+                        pending = tuple(response_tasks)
+                        if pending:
+                            try:
+                                await asyncio.wait_for(
+                                    asyncio.gather(*pending, return_exceptions=True), timeout=3.0
+                                )
+                            except asyncio.TimeoutError:
+                                await emit(client, crawl_id, "log", level="warning",
+                                           message="Some network response details timed out; continuing audit.",
+                                           url=url, page=page_number)
+
+                    page.on("response", schedule_response_inspection)
+                    page.on("dialog", lambda dialog: asyncio.create_task(dismiss_native_dialog(dialog)))
                     started = time.perf_counter()
                     response = None
                     preview_task = None
@@ -355,77 +665,78 @@ async def main():
                         preview_task = asyncio.create_task(live_preview(client, crawl_id, page, {"url": url, "page": page_number, "device": selected[0]}))
                         response = await page.goto(url, wait_until="domcontentloaded", timeout=45000)
                         await validate_public_url(page.url)
+                        if not same_origin_http_url(page.url, root_origin):
+                            raise ValueError("Cross-origin navigation was blocked during the crawl.")
                         try:
                             await page.wait_for_load_state("networkidle", timeout=7000)
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            await emit(client, crawl_id, "log", level="warning",
+                                       message=f"Network-idle wait timed out; continuing: {str(exc)[:120]}",
+                                       url=url, page=page_number)
+                        await flush_response_inspections()
+                        baseline_audit = await collect_full_page_audit(
+                            page, url, "page_load", selected, response, started,
+                            console_errors, page_errors, failed_network_responses,
+                            console_error_total, page_error_total, failed_network_total,
+                            total_page_bytes, heavy_images,
+                        )
+                        await emit(
+                            client, crawl_id, "ui_checks", url=url, page=page_number,
+                            checks=baseline_audit,
+                            message=f"Full audit · page load state · {url}",
+                        )
+                        clicked_count, clicked_navigation_urls, clicked_actions = await auto_click_safe_controls(
+                            page, client, crawl_id, url, page_number, root_origin
+                        )
+                        for clicked_url in clicked_navigation_urls:
+                            await enqueue_discovered(clicked_url, "safe interaction navigation")
+                        try:
+                            await page.wait_for_load_state("networkidle", timeout=5000)
+                        except Exception as exc:
+                            await emit(client, crawl_id, "log", level="warning",
+                                       message=f"Post-click stability wait timed out; continuing: {str(exc)[:120]}",
+                                       url=url, page=page_number)
+                        await flush_response_inspections()
+                        post_click_audit = await collect_full_page_audit(
+                            page, url, "post_click", selected, response, started,
+                            console_errors, page_errors, failed_network_responses,
+                            console_error_total, page_error_total, failed_network_total,
+                            total_page_bytes, heavy_images, clicked_actions,
+                        )
+                        await emit(
+                            client, crawl_id, "ui_checks", url=url, page=page_number,
+                            checks=post_click_audit,
+                            message=f"Full audit · post-click state ({clicked_count} safe clicks) · {url}",
+                        )
                         title = await page.title()
                         discovered = await page.evaluate("""() => ({
-                          links: [...document.querySelectorAll('a[href]')].map(a => a.href),
-                          brokenImages: [...document.images].filter(i => i.complete && i.naturalWidth === 0).length,
-                          horizontalOverflow: document.documentElement.scrollWidth > innerWidth,
-                          loadTime: Math.round(performance.now()),
-                          documentWidth: document.documentElement.scrollWidth,
-                          viewportWidth: innerWidth
+                          links: [...document.querySelectorAll('a[href]')].map(a => a.href)
                         })""")
-                        load_time = round((time.perf_counter() - started) * 1000)
-                        status = response.status if response else None
                         checks = {
-                            "http_status": status,
-                            "http_ok": bool(status and 200 <= status < 400),
-                            "load_time_ms": load_time,
-                            "total_page_bytes": total_page_bytes,
-                            "total_page_size_kb": round(total_page_bytes / 1024, 1),
-                            "heavy_images": heavy_images[:30],
-                            "heavy_image_count": len(heavy_images),
-                            "broken_assets": asset_failures[:50],
-                            "broken_asset_count": len(asset_failures),
-                            "console_errors": console_errors[:40],
-                            "console_error_count": len(console_errors),
-                            "broken_images": discovered["brokenImages"],
-                            "horizontal_overflow": discovered["horizontalOverflow"],
-                            "viewport_width": discovered["viewportWidth"],
-                            "document_width": discovered["documentWidth"],
+                            **post_click_audit,
+                            "audit_states": [baseline_audit, post_click_audit],
+                            "auto_clicked_controls": clicked_count,
                         }
                         await emit(client, crawl_id, "capturing", url=url, page=page_number, total=limit, device=selected[0], message=f"Capturing {url}")
-                        checks["devices"] = {}
                         for device in selected:
                             await page.set_viewport_size(DEVICES[device])
                             await page.wait_for_timeout(250)
                             if args.screenshot_mode in ("full_page", "both"):
                                 await scroll_page_for_full_capture(page)
-                            device_metrics = await page.evaluate("""() => ({
-                              broken_images: [...document.images].filter(i => i.complete && i.naturalWidth === 0).length,
-                              horizontal_overflow: document.documentElement.scrollWidth > innerWidth,
-                              viewport_width: innerWidth,
-                              document_width: document.documentElement.scrollWidth
-                            })""")
-                            checks["devices"][device] = device_metrics
+                            device_metrics = checks["viewport_checks"][device]
                             for mode in (("viewport", "full_page") if args.screenshot_mode == "both" else (args.screenshot_mode,)):
                                 await emit(client, crawl_id, "capturing", url=url, page=page_number, total=limit, device=device, mode=mode, message=f"Capturing {device} {mode}")
-                                ui_status = "pass" if checks["http_ok"] and not device_metrics["horizontal_overflow"] and not device_metrics["broken_images"] and not checks["console_error_count"] else "warning"
+                                ui_status = audit_ui_status(checks, device)
                                 await capture_screenshot(client, crawl_id, page, url, page_number, device, mode, ui_status)
-                        checks["horizontal_overflow"] = any(item["horizontal_overflow"] for item in checks["devices"].values())
-                        checks["broken_images"] = max((item["broken_images"] for item in checks["devices"].values()), default=0)
-                        await emit(client, crawl_id, "ui_checks", url=url, page=page_number, checks=checks)
+                        # The full per-URL, per-state payload is retained only in this live browser session.
+                        # Interleave one sitemap candidate before this page's links so a
+                        # large navigation list cannot starve sitemap discovery.
+                        if sitemap_queue and len(discovered_urls) < limit:
+                            await enqueue_discovered(sitemap_queue.popleft(), "sitemap")
                         for candidate in discovered["links"]:
-                            try:
-                                candidate = normalize_url(candidate)
-                                parsed = urlparse(candidate)
-                                root = urlparse(start_url)
-                                if same_site_http_url(candidate, root.hostname) and candidate not in seen and candidate not in queue and len(discovered_urls) < limit and not re.search(r"\.(pdf|zip|png|jpe?g|gif|svg|webp|mp4|mp3|css|js|xml|json)(\?|$)", candidate, re.I):
-                                    if not robots_parser.can_fetch("*", candidate):
-                                        continue
-                                    await validate_public_url(candidate)
-                                    queue.append(candidate)
-                                    if candidate not in discovered_set:
-                                        discovered_set.add(candidate)
-                                        discovered_urls.append(candidate)
-                            except Exception:
+                            if re.search(r"\.(pdf|zip|png|jpe?g|gif|svg|webp|mp4|mp3|css|js|xml|json)(\?|$)", candidate, re.I):
                                 continue
-                        await emit(client, crawl_id, "url_inventory", urls=discovered_urls, total=len(discovered_urls),
-                                   truncated=len(discovered_urls) >= limit, sources=["robots.txt", "sitemap.xml", "internal links"],
-                                   discovery=discovery_meta, message=f"Discovered {len(discovered_urls)} URLs so far")
+                            await enqueue_discovered(candidate, "same-origin link")
                         records.append({"url": url, "title": title, "status": status, "checks": checks})
                         await emit(client, crawl_id, "page_done", url=url, page=page_number, total=limit, device=selected[-1], status=status, checks=checks, message=f"Completed page {page_number}")
                     except Exception as exc:
