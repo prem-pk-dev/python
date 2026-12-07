@@ -1,6 +1,6 @@
 import unittest
 
-from scripts.site_discovery import parse_sitemap_document, same_site_http_url
+from scripts.site_discovery import (parse_sitemap_document, same_site_http_url,\n                                    same_origin_http_url, is_safe_interactive_label)
 
 
 class SitemapDiscoveryTests(unittest.TestCase):
@@ -20,6 +20,25 @@ class SitemapDiscoveryTests(unittest.TestCase):
         self.assertEqual(parse_sitemap_document("<feed><entry/></feed>"), ("unknown", []))
         with self.assertRaises(Exception):
             parse_sitemap_document("<urlset>")
+
+    def test_same_origin_is_stricter_than_same_site(self):
+        self.assertTrue(same_origin_http_url("https://example.com/a", "https://example.com/"))
+        self.assertTrue(same_origin_http_url("https://example.com:443/a", "https://example.com/"))
+        self.assertFalse(same_origin_http_url("https://www.example.com/a", "https://example.com/"))
+        self.assertFalse(same_origin_http_url("http://example.com/a", "https://example.com/"))
+        self.assertFalse(same_origin_http_url("https://example.com:8443/a", "https://example.com/"))
+        self.assertFalse(same_origin_http_url("https://other.example.com/a", "https://example.com/"))
+        self.assertFalse(same_origin_http_url("javascript:alert(1)", "https://example.com/"))
+
+    def test_safe_auto_click_filter(self):
+        self.assertTrue(is_safe_interactive_label("Open navigation menu", "button"))
+        self.assertTrue(is_safe_interactive_label("Overview", "div"))
+        for label in ("Delete account", "Remove user", "Log out", "Reset settings",
+                      "Clear data", "Pay now", "Checkout", "Submit", "Unsubscribe",
+                      "Sign in", "Confirm purchase", "Accept all cookies"):
+            self.assertFalse(is_safe_interactive_label(label))
+        self.assertFalse(is_safe_interactive_label("Continue", "button", "submit"))
+        self.assertFalse(is_safe_interactive_label("Toggle", "button", "", True))
 
     def test_same_host_only(self):
         self.assertTrue(same_site_http_url("https://example.com/a", "example.com"))
