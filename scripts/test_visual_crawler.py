@@ -30,6 +30,7 @@ class SitemapDiscoveryTests(unittest.TestCase):
         self.assertFalse(same_origin_http_url("https://example.com:8443/a", "https://example.com/"))
         self.assertFalse(same_origin_http_url("https://other.example.com/a", "https://example.com/"))
         self.assertFalse(same_origin_http_url("javascript:alert(1)", "https://example.com/"))
+        self.assertFalse(same_origin_http_url("https://user@example.com/a", "https://example.com/"))
 
     def test_safe_auto_click_filter(self):
         self.assertTrue(is_safe_interactive_label("Open navigation menu", "button"))
