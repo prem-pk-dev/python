@@ -13,7 +13,7 @@ import time
 import gzip
 from urllib.parse import urljoin
 from urllib.robotparser import RobotFileParser
-from site_discovery import parse_sitemap_document, same_site_http_url
+from site_discovery import parse_sitemap_document, same_origin_http_url, is_safe_interactive_label
 from collections import deque
 from urllib.parse import urldefrag, urlparse, urlunparse
 
@@ -90,7 +90,7 @@ async def discover_sitemap_urls(client, start_url, limit):
         if sitemap_url in visited_sitemaps:
             continue
         visited_sitemaps.add(sitemap_url)
-        if not same_site_http_url(sitemap_url, root.hostname):
+        if not same_origin_http_url(sitemap_url, start_url):
             continue
         try:
             await validate_public_url(sitemap_url)
@@ -102,12 +102,12 @@ async def discover_sitemap_urls(client, start_url, limit):
             if kind == "index":
                 for location in locations:
                     child = urljoin(final_url, location)
-                    if same_site_http_url(child, root.hostname) and child not in visited_sitemaps and len(sitemap_queue) < MAX_SITEMAP_FILES:
+                    if same_origin_http_url(child, start_url) and child not in visited_sitemaps and len(sitemap_queue) < MAX_SITEMAP_FILES:
                         sitemap_queue.append(child)
             elif kind == "urlset":
                 for location in locations:
                     candidate = normalize_url(urljoin(final_url, location))
-                    if not same_site_http_url(candidate, root.hostname) or candidate in found_set:
+                    if not same_origin_http_url(candidate, start_url) or candidate in found_set:
                         continue
                     if not robots_parser.can_fetch("*", candidate) and robots_status and 200 <= robots_status < 300:
                         continue
@@ -265,6 +265,81 @@ async def scroll_page_for_full_capture(page, max_steps=120):
         await page.wait_for_timeout(350)
 
 
+async def auto_click_safe_controls(page, client, crawl_id, url, page_number, root_url, max_clicks=24):
+    """Click a bounded set of visible, non-form UI controls; never submit or leave origin."""
+    selector = "button,[role='tab'],input[type='checkbox'],input[type='radio'],[role='switch'],[aria-pressed]"
+    controls = page.locator(selector)
+    try:
+        count = min(await controls.count(), 60)
+    except Exception:
+        return 0, []
+    clicked = 0
+    navigated_urls = []
+    for index in range(count):
+        if clicked >= max_clicks or page.is_closed():
+            break
+        control = controls.nth(index)
+        try:
+            details = await control.evaluate("""el => {
+                const style = getComputedStyle(el), rect = el.getBoundingClientRect();
+                const visible = !!(rect.width && rect.height) && style.display !== 'none' &&
+                    style.visibility !== 'hidden' && Number(style.opacity || 1) > 0 &&
+                    rect.bottom > 0 && rect.right > 0 && rect.top < innerHeight && rect.left < innerWidth;
+                return {
+                    visible, disabled: !!el.disabled || el.getAttribute('aria-disabled') === 'true',
+                    type: (el.getAttribute('type') || '').toLowerCase(),
+                    tag: el.tagName.toLowerCase(), role: el.getAttribute('role') || '',
+                    inForm: !!el.closest('form'),
+                    label: [el.getAttribute('aria-label'), el.getAttribute('title'),
+                        el.innerText, el.value, el.getAttribute('name')].filter(Boolean).join(' ').trim()
+                };
+            }""")
+            if not details["visible"] or details["disabled"]:
+                continue
+            if not is_safe_interactive_label(
+                details["label"], details["tag"], details["type"], details["inForm"]
+            ):
+                continue
+            before_url = normalize_url(page.url)
+            await emit(
+                client, crawl_id, "log", level="info",
+                message=f"Safe auto-click {clicked + 1}: {details['label'][:90]}",
+                url=url, page=page_number,
+            )
+            await control.click(timeout=2500, no_wait_after=True)
+            clicked += 1
+            await page.wait_for_timeout(180)
+            if page.is_closed():
+                break
+            after_url = normalize_url(page.url)
+            if after_url != before_url:
+                if same_origin_http_url(after_url, root_url):
+                    navigated_urls.append(after_url)
+                # Return to the page under inspection; the navigated URL remains queued for its own pass.
+                await page.goto(before_url, wait_until="domcontentloaded", timeout=12000)
+        except Exception as exc:
+            await emit(
+                client, crawl_id, "log", level="warning",
+                message=f"Safe auto-click skipped control {index + 1}: {str(exc)[:150]}",
+                url=url, page=page_number,
+            )
+    if clicked:
+        await emit(
+            client, crawl_id, "log", level="success",
+            message=f"Safe auto-clicker completed: {clicked} control(s) clicked on this page.",
+            url=url, page=page_number,
+        )
+    return clicked, navigated_urls
+
+
+async def dismiss_native_dialog(dialog):
+    """Dismiss JavaScript alert/confirm/prompt dialogs so they cannot stall the runner."""
+    try:
+        await dialog.dismiss()
+    except Exception:
+        pass
+
+
 async def capture_screenshot(client, crawl_id, page, url, page_number, device, mode, ui_status):
     try:
         raw = await page.screenshot(
@@ -305,16 +380,43 @@ async def main():
         sitemap_urls, discovery_meta, robots_parser = await discover_sitemap_urls(client, start_url, max(0, limit - 1))
         if discovery_meta["robots_status"] and 200 <= discovery_meta["robots_status"] < 300 and not robots_parser.can_fetch("*", start_url):
             raise ValueError("The requested start URL is disallowed by the site's robots.txt rules.")
+        # Crawl the entry point first. Sitemap candidates are interleaved with links found
+        # on visited pages so one large sitemap cannot crowd out same-origin navigation.
         queue = deque([start_url])
-        for candidate in sitemap_urls:
-            if candidate != start_url and candidate not in queue:
-                queue.append(candidate)
-        discovered_urls = list(dict.fromkeys([start_url, *sitemap_urls]))[:limit]
-        discovered_set = set(discovered_urls)
+        sitemap_queue = deque(url for url in sitemap_urls if url != start_url)
+        discovered_urls = [start_url]
+        discovered_set = {start_url}
+        queued_set = {start_url}
+        root_origin = start_url
         await emit(client, crawl_id, "url_inventory", urls=discovered_urls, total=len(discovered_urls),
-                   truncated=discovery_meta["sitemaps_truncated"] or discovery_meta["url_limit_reached"], sources=["robots.txt", "sitemap.xml", "internal links"],
-                   discovery=discovery_meta, message=f"URL discovery seeded {len(discovered_urls)} same-site URLs")
+                   truncated=bool(sitemap_queue), sources=["robots.txt", "sitemap.xml", "same-origin links"],
+                   discovery=discovery_meta, message="URL discovery started from the entered website")
         seen = set()
+
+        async def enqueue_discovered(candidate, source):
+            try:
+                candidate = normalize_url(urljoin(start_url, candidate))
+                if not same_origin_http_url(candidate, root_origin):
+                    return False
+                if candidate in discovered_set or len(discovered_urls) >= limit:
+                    return False
+                if not robots_parser.can_fetch("*", candidate):
+                    return False
+                await validate_public_url(candidate)
+                discovered_set.add(candidate)
+                queued_set.add(candidate)
+                discovered_urls.append(candidate)
+                queue.append(candidate)
+                await emit(client, crawl_id, "url_inventory", urls=discovered_urls,
+                           total=len(discovered_urls), truncated=bool(sitemap_queue) or len(discovered_urls) >= limit,
+                           sources=["robots.txt", "sitemap.xml", "same-origin links"],
+                           discovery=discovery_meta,
+                           message=f"Discovered {len(discovered_urls)}/{limit} URLs ({source})")
+                return True
+            except Exception as exc:
+                await emit(client, crawl_id, "log", level="warning",
+                           message=f"Skipped discovered URL: {str(exc)[:150]}")
+                return False
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(headless=True)
             try:
@@ -347,6 +449,7 @@ async def main():
                         except Exception:
                             pass
                     page.on("response", lambda response: asyncio.create_task(inspect_response(response)))
+                    page.on("dialog", lambda dialog: asyncio.create_task(dismiss_native_dialog(dialog)))
                     started = time.perf_counter()
                     response = None
                     preview_task = None
@@ -355,10 +458,19 @@ async def main():
                         preview_task = asyncio.create_task(live_preview(client, crawl_id, page, {"url": url, "page": page_number, "device": selected[0]}))
                         response = await page.goto(url, wait_until="domcontentloaded", timeout=45000)
                         await validate_public_url(page.url)
+                        if not same_origin_http_url(page.url, root_origin):
+                            raise ValueError("Cross-origin navigation was blocked during the crawl.")
                         try:
                             await page.wait_for_load_state("networkidle", timeout=7000)
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            await emit(client, crawl_id, "log", level="warning",
+                                       message=f"Network-idle wait timed out; continuing: {str(exc)[:120]}",
+                                       url=url, page=page_number)
+                        clicked_count, clicked_navigation_urls = await auto_click_safe_controls(
+                            page, client, crawl_id, url, page_number, root_origin
+                        )
+                        for clicked_url in clicked_navigation_urls:
+                            await enqueue_discovered(clicked_url, "safe interaction navigation")
                         title = await page.title()
                         discovered = await page.evaluate("""() => ({
                           links: [...document.querySelectorAll('a[href]')].map(a => a.href),
@@ -409,23 +521,13 @@ async def main():
                         checks["broken_images"] = max((item["broken_images"] for item in checks["devices"].values()), default=0)
                         await emit(client, crawl_id, "ui_checks", url=url, page=page_number, checks=checks)
                         for candidate in discovered["links"]:
-                            try:
-                                candidate = normalize_url(candidate)
-                                parsed = urlparse(candidate)
-                                root = urlparse(start_url)
-                                if same_site_http_url(candidate, root.hostname) and candidate not in seen and candidate not in queue and len(discovered_urls) < limit and not re.search(r"\.(pdf|zip|png|jpe?g|gif|svg|webp|mp4|mp3|css|js|xml|json)(\?|$)", candidate, re.I):
-                                    if not robots_parser.can_fetch("*", candidate):
-                                        continue
-                                    await validate_public_url(candidate)
-                                    queue.append(candidate)
-                                    if candidate not in discovered_set:
-                                        discovered_set.add(candidate)
-                                        discovered_urls.append(candidate)
-                            except Exception:
+                            if re.search(r"\.(pdf|zip|png|jpe?g|gif|svg|webp|mp4|mp3|css|js|xml|json)(\?|$)", candidate, re.I):
                                 continue
-                        await emit(client, crawl_id, "url_inventory", urls=discovered_urls, total=len(discovered_urls),
-                                   truncated=len(discovered_urls) >= limit, sources=["robots.txt", "sitemap.xml", "internal links"],
-                                   discovery=discovery_meta, message=f"Discovered {len(discovered_urls)} URLs so far")
+                            await enqueue_discovered(candidate, "same-origin link")
+                        # Add one sitemap candidate after each page so links and sitemap URLs
+                        # both get a chance within the selected maximum-page budget.
+                        if sitemap_queue and len(discovered_urls) < limit:
+                            await enqueue_discovered(sitemap_queue.popleft(), "sitemap")
                         records.append({"url": url, "title": title, "status": status, "checks": checks})
                         await emit(client, crawl_id, "page_done", url=url, page=page_number, total=limit, device=selected[-1], status=status, checks=checks, message=f"Completed page {page_number}")
                     except Exception as exc:
