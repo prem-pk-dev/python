@@ -496,6 +496,7 @@ async def main():
                             "broken_asset_count": len(asset_failures),
                             "console_errors": console_errors[:40],
                             "console_error_count": len(console_errors),
+                            "auto_clicked_controls": clicked_count,
                             "broken_images": discovered["brokenImages"],
                             "horizontal_overflow": discovered["horizontalOverflow"],
                             "viewport_width": discovered["viewportWidth"],
