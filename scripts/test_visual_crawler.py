@@ -1,6 +1,7 @@
 import unittest
 
-from scripts.site_discovery import (parse_sitemap_document, same_site_http_url,\n                                    same_origin_http_url, is_safe_interactive_label)
+from scripts.site_discovery import (parse_sitemap_document, same_site_http_url,
+                                    same_origin_http_url, is_safe_interactive_label)
 
 
 class SitemapDiscoveryTests(unittest.TestCase):
