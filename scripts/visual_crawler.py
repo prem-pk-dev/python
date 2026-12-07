@@ -291,6 +291,8 @@ async def auto_click_safe_controls(page, client, crawl_id, url, page_number, roo
                     tag: el.tagName.toLowerCase(), role: el.getAttribute('role') || '',
                     inForm: !!el.closest('form'),
                     label: [el.getAttribute('aria-label'), el.getAttribute('title'),
+                        el.labels ? [...el.labels].map(label => label.innerText).join(' ') : '',
+                        (el.getAttribute('aria-labelledby') || '').split(/\\s+/).map(id => document.getElementById(id)?.innerText || '').join(' '),
                         el.innerText, el.value, el.getAttribute('name')].filter(Boolean).join(' ').trim()
                 };
             }""")
