@@ -37,7 +37,7 @@ def same_origin_http_url(candidate, root_url):
         root = urlparse(root_url)
         if target.scheme not in ("http", "https") or root.scheme not in ("http", "https"):
             return False
-        if not target.hostname or not root.hostname or target.username or target.password:
+        if not target.hostname or not root.hostname or target.username or target.password or root.username or root.password:
             return False
         target_port = target.port or (443 if target.scheme == "https" else 80)
         root_port = root.port or (443 if root.scheme == "https" else 80)
