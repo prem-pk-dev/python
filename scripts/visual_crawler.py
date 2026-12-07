@@ -292,7 +292,7 @@ async def auto_click_safe_controls(page, client, crawl_id, url, page_number, roo
                     inForm: !!el.closest('form'),
                     label: [el.getAttribute('aria-label'), el.getAttribute('title'),
                         el.labels ? [...el.labels].map(label => label.innerText).join(' ') : '',
-                        (el.getAttribute('aria-labelledby') || '').split(/\\s+/).map(id => document.getElementById(id)?.innerText || '').join(' '),
+                        (el.getAttribute('aria-labelledby') || '').trim().split(' ').map(id => document.getElementById(id)?.innerText || '').join(' '),
                         el.innerText, el.value, el.getAttribute('name')].filter(Boolean).join(' ').trim()
                 };
             }""")
@@ -388,7 +388,6 @@ async def main():
         sitemap_queue = deque(url for url in sitemap_urls if url != start_url)
         discovered_urls = [start_url]
         discovered_set = {start_url}
-        queued_set = {start_url}
         root_origin = start_url
         await emit(client, crawl_id, "url_inventory", urls=discovered_urls, total=len(discovered_urls),
                    truncated=bool(sitemap_queue), sources=["robots.txt", "sitemap.xml", "same-origin links"],
@@ -406,7 +405,6 @@ async def main():
                     return False
                 await validate_public_url(candidate)
                 discovered_set.add(candidate)
-                queued_set.add(candidate)
                 discovered_urls.append(candidate)
                 queue.append(candidate)
                 await emit(client, crawl_id, "url_inventory", urls=discovered_urls,
@@ -430,7 +428,13 @@ async def main():
                     seen.add(url)
                     page_number = len(records) + 1
                     page = await browser.new_page(viewport=DEVICES["Desktop"])
-                    await page.route("**/*", request_guard)
+                    async def same_origin_request_guard(route):
+                        request = route.request
+                        if request.is_navigation_request() and not same_origin_http_url(request.url, root_origin):
+                            await route.abort("blockedbyclient")
+                            return
+                        await request_guard(route)
+                    await page.route("**/*", same_origin_request_guard)
                     console_errors = []
                     asset_failures = []
                     heavy_images = []
