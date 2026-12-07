@@ -367,6 +367,152 @@ async def capture_screenshot(client, crawl_id, page, url, page_number, device, m
         await emit(client, crawl_id, "log", level="error", message=f"{device} {mode} screenshot skipped: {str(exc)[:240]}")
 
 
+async def collect_full_page_audit(
+    page, url, phase, selected_devices, response, started,
+    console_errors, page_errors, failed_network_responses,
+    total_page_bytes, heavy_images, auto_clicked_controls=0,
+):
+    """Collect a full in-memory audit snapshot for one page state and its viewports."""
+    await scroll_page_for_full_capture(page)
+    viewport_names = list(dict.fromkeys(["Desktop", "Mobile", *selected_devices]))
+    viewport_checks = {}
+    for device in viewport_names:
+        await page.set_viewport_size(DEVICES[device])
+        await page.wait_for_timeout(180)
+        viewport_checks[device] = await page.evaluate("""() => {
+            const visible = el => {
+                const style = getComputedStyle(el), r = el.getBoundingClientRect();
+                return r.width > 1 && r.height > 1 && style.display !== 'none' &&
+                    style.visibility !== 'hidden' && Number(style.opacity || 1) > 0 &&
+                    r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth;
+            };
+            const rectOf = el => {
+                const r = el.getBoundingClientRect();
+                return {left:r.left, top:r.top, right:r.right, bottom:r.bottom,
+                        width:r.width, height:r.height};
+            };
+            const images = [...document.images];
+            const brokenImages = images.filter(img => !img.complete || img.naturalWidth === 0);
+            const clippingWarnings = [];
+            const overlapWarnings = [];
+            const candidates = [...document.querySelectorAll(
+                'button,a[href],input,select,textarea,[role="button"],[role="tab"],h1,h2,h3,img,[role="dialog"]'
+            )].filter(visible).slice(0, 100);
+            for (const el of candidates) {
+                const r = rectOf(el);
+                let parent = el.parentElement;
+                while (parent && parent !== document.body && parent !== document.documentElement) {
+                    const style = getComputedStyle(parent);
+                    const pr = parent.getBoundingClientRect();
+                    const clipsX = ['hidden','clip','auto','scroll'].includes(style.overflowX);
+                    const clipsY = ['hidden','clip','auto','scroll'].includes(style.overflowY);
+                    const clippedX = clipsX && (r.left < pr.left - 2 || r.right > pr.right + 2);
+                    const clippedY = clipsY && (r.top < pr.top - 2 || r.bottom > pr.bottom + 2);
+                    if (clippedX || clippedY) {
+                        clippingWarnings.push({
+                            element: el.tagName.toLowerCase(),
+                            label: (el.innerText || el.getAttribute('aria-label') || el.getAttribute('alt') || '').trim().slice(0, 100),
+                            clipped_by: parent.tagName.toLowerCase() + (parent.id ? '#'+parent.id : ''),
+                            axes: [clippedX ? 'horizontal' : '', clippedY ? 'vertical' : ''].filter(Boolean)
+                        });
+                        break;
+                    }
+                    parent = parent.parentElement;
+                }
+                if (clippingWarnings.length >= 25) break;
+            }
+            for (let i=0; i<candidates.length && overlapWarnings.length<25; i++) {
+                const a=candidates[i], ar=rectOf(a), aa=ar.width*ar.height;
+                if (aa < 900) continue;
+                for (let j=i+1; j<candidates.length && overlapWarnings.length<25; j++) {
+                    const b=candidates[j];
+                    if (a.contains(b) || b.contains(a)) continue;
+                    const br=rectOf(b), ba=br.width*br.height;
+                    if (ba < 900) continue;
+                    const iw=Math.max(0,Math.min(ar.right,br.right)-Math.max(ar.left,br.left));
+                    const ih=Math.max(0,Math.min(ar.bottom,br.bottom)-Math.max(ar.top,br.top));
+                    const intersection=iw*ih;
+                    if (intersection/Math.min(aa,ba) < 0.30) continue;
+                    overlapWarnings.push({
+                        first: a.tagName.toLowerCase() + (a.id ? '#'+a.id : ''),
+                        second: b.tagName.toLowerCase() + (b.id ? '#'+b.id : ''),
+                        overlap_percent: Math.round(intersection/Math.min(aa,ba)*100)
+                    });
+                }
+            }
+            const title=document.querySelector('title')?.textContent?.trim() || '';
+            const description=document.querySelector('meta[name="description"]')?.content?.trim() || '';
+            const headings=[...document.querySelectorAll('h1')].map(h=>h.innerText.trim()).filter(Boolean);
+            const missingAlt=images.filter(img=>!img.hasAttribute('alt') || !img.getAttribute('alt').trim());
+            return {
+                viewport_width: innerWidth,
+                document_width: document.documentElement.scrollWidth,
+                horizontal_overflow: document.documentElement.scrollWidth > innerWidth,
+                broken_images: brokenImages.length,
+                broken_image_urls: brokenImages.slice(0,50).map(img=>img.currentSrc || img.src || ''),
+                layout_warnings: {
+                    clipped: clippingWarnings,
+                    overlapping: overlapWarnings,
+                    clipped_count: clippingWarnings.length,
+                    overlapping_count: overlapWarnings.length
+                },
+                seo: {
+                    title_present: !!title,
+                    title,
+                    meta_description_present: !!description,
+                    meta_description: description,
+                    h1_present: headings.length > 0,
+                    h1_count: headings.length,
+                    h1_text: headings.slice(0,10),
+                    images_missing_alt: missingAlt.length,
+                    missing_alt_images: missingAlt.slice(0,50).map(img=>img.currentSrc || img.src || '')
+                }
+            };
+        }""")
+    await page.set_viewport_size(DEVICES["Desktop"])
+    nav_timing = await page.evaluate("""() => {
+        const n=performance.getEntriesByType('navigation')[0];
+        return n ? Math.round(n.loadEventEnd || n.domContentLoadedEventEnd || performance.now())
+                 : Math.round(performance.now());
+    }""")
+    primary = viewport_checks["Desktop"]
+    all_layout = {
+        "clipped": [dict(device=name, **item) for name, metrics in viewport_checks.items()
+                    for item in metrics["layout_warnings"]["clipped"]],
+        "overlapping": [dict(device=name, **item) for name, metrics in viewport_checks.items()
+                        for item in metrics["layout_warnings"]["overlapping"]],
+    }
+    all_layout["clipped_count"] = len(all_layout["clipped"])
+    all_layout["overlapping_count"] = len(all_layout["overlapping"])
+    return {
+        "url": url,
+        "audit_phase": phase,
+        "http_status": response.status if response else None,
+        "http_ok": bool(response and 200 <= response.status < 400),
+        "load_time_ms": nav_timing,
+        "elapsed_since_navigation_ms": round((time.perf_counter() - started) * 1000),
+        "total_page_bytes": total_page_bytes,
+        "total_page_size_kb": round(total_page_bytes / 1024, 1),
+        "heavy_images": heavy_images[:30],
+        "heavy_image_count": len(heavy_images),
+        "console_errors": console_errors[:40],
+        "console_error_count": len(console_errors),
+        "page_errors": page_errors[:40],
+        "page_error_count": len(page_errors),
+        "failed_network_responses": failed_network_responses[:100],
+        "failed_network_response_count": len(failed_network_responses),
+        "broken_assets": failed_network_responses[:50],
+        "broken_asset_count": len(failed_network_responses),
+        "auto_clicked_controls": auto_clicked_controls,
+        "viewport_checks": viewport_checks,
+        "devices": viewport_checks,
+        "horizontal_overflow": any(item["horizontal_overflow"] for item in viewport_checks.values()),
+        "broken_images": max((item["broken_images"] for item in viewport_checks.values()), default=0),
+        "layout_warnings": all_layout,
+        "seo": primary["seo"],
+    }
+
+
 async def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--crawl-id", required=True)
@@ -444,11 +590,14 @@ async def main():
                         await request_guard(route)
                     await page.route("**/*", same_origin_request_guard)
                     console_errors = []
-                    asset_failures = []
+                    page_errors = []
+                    failed_network_responses = []
                     heavy_images = []
                     total_page_bytes = 0
-                    page.on("console", lambda message: console_errors.append(message.text[:240]) if message.type == "error" and len(console_errors) < 40 else None)
-                    page.on("pageerror", lambda error: console_errors.append(str(error)[:240]) if len(console_errors) < 40 else None)
+                    response_tasks = set()
+                    page.on("console", lambda message: console_errors.append(message.text[:500]) if message.type == "error" and len(console_errors) < 40 else None)
+                    page.on("pageerror", lambda error: page_errors.append(str(error)[:500]) if len(page_errors) < 40 else None)
+
                     async def inspect_response(asset_response):
                         nonlocal total_page_bytes
                         try:
@@ -458,11 +607,32 @@ async def main():
                             resource_type = asset_response.request.resource_type
                             if resource_type == "image" and size > 500 * 1024 and len(heavy_images) < 30:
                                 heavy_images.append({"url": asset_response.url, "bytes": size})
-                            if asset_response.status >= 400 and len(asset_failures) < 50:
-                                asset_failures.append({"url": asset_response.url, "status": asset_response.status, "resource_type": resource_type})
+                            if asset_response.status >= 400 and len(failed_network_responses) < 100:
+                                failed_network_responses.append({
+                                    "url": asset_response.url, "status": asset_response.status,
+                                    "resource_type": resource_type,
+                                })
                         except Exception:
                             pass
-                    page.on("response", lambda response: asyncio.create_task(inspect_response(response)))
+
+                    def schedule_response_inspection(asset_response):
+                        task = asyncio.create_task(inspect_response(asset_response))
+                        response_tasks.add(task)
+                        task.add_done_callback(response_tasks.discard)
+
+                    async def flush_response_inspections():
+                        pending = tuple(response_tasks)
+                        if pending:
+                            try:
+                                await asyncio.wait_for(
+                                    asyncio.gather(*pending, return_exceptions=True), timeout=3.0
+                                )
+                            except asyncio.TimeoutError:
+                                await emit(client, crawl_id, "log", level="warning",
+                                           message="Some network response details timed out; continuing audit.",
+                                           url=url, page=page_number)
+
+                    page.on("response", schedule_response_inspection)
                     page.on("dialog", lambda dialog: asyncio.create_task(dismiss_native_dialog(dialog)))
                     started = time.perf_counter()
                     response = None
@@ -480,61 +650,60 @@ async def main():
                             await emit(client, crawl_id, "log", level="warning",
                                        message=f"Network-idle wait timed out; continuing: {str(exc)[:120]}",
                                        url=url, page=page_number)
+                        await flush_response_inspections()
+                        baseline_audit = await collect_full_page_audit(
+                            page, url, "page_load", selected, response, started,
+                            console_errors, page_errors, failed_network_responses,
+                            total_page_bytes, heavy_images,
+                        )
+                        await emit(
+                            client, crawl_id, "ui_checks", url=url, page=page_number,
+                            checks=baseline_audit,
+                            message=f"Full audit · page load state · {url}",
+                        )
                         clicked_count, clicked_navigation_urls = await auto_click_safe_controls(
                             page, client, crawl_id, url, page_number, root_origin
                         )
                         for clicked_url in clicked_navigation_urls:
                             await enqueue_discovered(clicked_url, "safe interaction navigation")
+                        try:
+                            await page.wait_for_load_state("networkidle", timeout=5000)
+                        except Exception as exc:
+                            await emit(client, crawl_id, "log", level="warning",
+                                       message=f"Post-click stability wait timed out; continuing: {str(exc)[:120]}",
+                                       url=url, page=page_number)
+                        await flush_response_inspections()
+                        post_click_audit = await collect_full_page_audit(
+                            page, url, "post_click", selected, response, started,
+                            console_errors, page_errors, failed_network_responses,
+                            total_page_bytes, heavy_images, clicked_count,
+                        )
+                        await emit(
+                            client, crawl_id, "ui_checks", url=url, page=page_number,
+                            checks=post_click_audit,
+                            message=f"Full audit · post-click state ({clicked_count} safe clicks) · {url}",
+                        )
                         title = await page.title()
                         discovered = await page.evaluate("""() => ({
-                          links: [...document.querySelectorAll('a[href]')].map(a => a.href),
-                          brokenImages: [...document.images].filter(i => i.complete && i.naturalWidth === 0).length,
-                          horizontalOverflow: document.documentElement.scrollWidth > innerWidth,
-                          loadTime: Math.round(performance.now()),
-                          documentWidth: document.documentElement.scrollWidth,
-                          viewportWidth: innerWidth
+                          links: [...document.querySelectorAll('a[href]')].map(a => a.href)
                         })""")
-                        load_time = round((time.perf_counter() - started) * 1000)
-                        status = response.status if response else None
                         checks = {
-                            "http_status": status,
-                            "http_ok": bool(status and 200 <= status < 400),
-                            "load_time_ms": load_time,
-                            "total_page_bytes": total_page_bytes,
-                            "total_page_size_kb": round(total_page_bytes / 1024, 1),
-                            "heavy_images": heavy_images[:30],
-                            "heavy_image_count": len(heavy_images),
-                            "broken_assets": asset_failures[:50],
-                            "broken_asset_count": len(asset_failures),
-                            "console_errors": console_errors[:40],
-                            "console_error_count": len(console_errors),
+                            **post_click_audit,
+                            "audit_states": [baseline_audit, post_click_audit],
                             "auto_clicked_controls": clicked_count,
-                            "broken_images": discovered["brokenImages"],
-                            "horizontal_overflow": discovered["horizontalOverflow"],
-                            "viewport_width": discovered["viewportWidth"],
-                            "document_width": discovered["documentWidth"],
                         }
                         await emit(client, crawl_id, "capturing", url=url, page=page_number, total=limit, device=selected[0], message=f"Capturing {url}")
-                        checks["devices"] = {}
                         for device in selected:
                             await page.set_viewport_size(DEVICES[device])
                             await page.wait_for_timeout(250)
                             if args.screenshot_mode in ("full_page", "both"):
                                 await scroll_page_for_full_capture(page)
-                            device_metrics = await page.evaluate("""() => ({
-                              broken_images: [...document.images].filter(i => i.complete && i.naturalWidth === 0).length,
-                              horizontal_overflow: document.documentElement.scrollWidth > innerWidth,
-                              viewport_width: innerWidth,
-                              document_width: document.documentElement.scrollWidth
-                            })""")
-                            checks["devices"][device] = device_metrics
+                            device_metrics = checks["viewport_checks"][device]
                             for mode in (("viewport", "full_page") if args.screenshot_mode == "both" else (args.screenshot_mode,)):
                                 await emit(client, crawl_id, "capturing", url=url, page=page_number, total=limit, device=device, mode=mode, message=f"Capturing {device} {mode}")
-                                ui_status = "pass" if checks["http_ok"] and not device_metrics["horizontal_overflow"] and not device_metrics["broken_images"] and not checks["console_error_count"] else "warning"
+                                ui_status = "pass" if checks["http_ok"] and not device_metrics["horizontal_overflow"] and not device_metrics["broken_images"] and not checks["console_error_count"] and not checks["page_error_count"] and not checks["failed_network_response_count"] and not checks["layout_warnings"]["clipped_count"] and not checks["layout_warnings"]["overlapping_count"] else "warning"
                                 await capture_screenshot(client, crawl_id, page, url, page_number, device, mode, ui_status)
-                        checks["horizontal_overflow"] = any(item["horizontal_overflow"] for item in checks["devices"].values())
-                        checks["broken_images"] = max((item["broken_images"] for item in checks["devices"].values()), default=0)
-                        await emit(client, crawl_id, "ui_checks", url=url, page=page_number, checks=checks)
+                        # The full per-URL, per-state payload is retained only in this live browser session.
                         # Interleave one sitemap candidate before this page's links so a
                         # large navigation list cannot starve sitemap discovery.
                         if sitemap_queue and len(discovered_urls) < limit:
