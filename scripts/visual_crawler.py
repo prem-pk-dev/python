@@ -373,7 +373,7 @@ async def collect_full_page_audit(
     total_page_bytes, heavy_images, auto_clicked_controls=0,
 ):
     """Collect a full in-memory audit snapshot for one page state and its viewports."""
-    await scroll_page_for_full_capture(page)
+    await scroll_page_for_full_capture(page, max_steps=40)
     viewport_names = list(dict.fromkeys(["Desktop", "Mobile", *selected_devices]))
     viewport_checks = {}
     for device in viewport_names:
@@ -511,6 +511,23 @@ async def collect_full_page_audit(
         "layout_warnings": all_layout,
         "seo": primary["seo"],
     }
+
+
+def audit_ui_status(checks, device):
+    """Return the screenshot QA status using the full audit snapshot."""
+    metrics = checks.get("viewport_checks", {}).get(device, {})
+    layout = checks.get("layout_warnings", {})
+    clean = (
+        checks.get("http_ok", False)
+        and not metrics.get("horizontal_overflow", False)
+        and not metrics.get("broken_images", 0)
+        and not checks.get("console_error_count", 0)
+        and not checks.get("page_error_count", 0)
+        and not checks.get("failed_network_response_count", 0)
+        and not layout.get("clipped_count", 0)
+        and not layout.get("overlapping_count", 0)
+    )
+    return "pass" if clean else "warning"
 
 
 async def main():
@@ -701,7 +718,7 @@ async def main():
                             device_metrics = checks["viewport_checks"][device]
                             for mode in (("viewport", "full_page") if args.screenshot_mode == "both" else (args.screenshot_mode,)):
                                 await emit(client, crawl_id, "capturing", url=url, page=page_number, total=limit, device=device, mode=mode, message=f"Capturing {device} {mode}")
-                                ui_status = "pass" if checks["http_ok"] and not device_metrics["horizontal_overflow"] and not device_metrics["broken_images"] and not checks["console_error_count"] and not checks["page_error_count"] and not checks["failed_network_response_count"] and not checks["layout_warnings"]["clipped_count"] and not checks["layout_warnings"]["overlapping_count"] else "warning"
+                                ui_status = audit_ui_status(checks, device)
                                 await capture_screenshot(client, crawl_id, page, url, page_number, device, mode, ui_status)
                         # The full per-URL, per-state payload is retained only in this live browser session.
                         # Interleave one sitemap candidate before this page's links so a
