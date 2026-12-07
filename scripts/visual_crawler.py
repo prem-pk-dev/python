@@ -99,6 +99,8 @@ async def discover_sitemap_urls(client, start_url, limit):
             if status < 200 or status >= 300:
                 continue
             kind, locations = parse_sitemap_document(xml_text)
+            if not same_origin_http_url(final_url, start_url):
+                raise ValueError("Sitemap redirected outside the entry origin.")
             if kind == "index":
                 for location in locations:
                     child = urljoin(final_url, location)
@@ -325,6 +327,12 @@ async def auto_click_safe_controls(page, client, crawl_id, url, page_number, roo
                 message=f"Safe auto-click skipped control {index + 1}: {str(exc)[:150]}",
                 url=url, page=page_number,
             )
+    if not page.is_closed():
+        try:
+            await page.evaluate("window.scrollTo(0, 0)")
+            await page.wait_for_timeout(120)
+        except Exception:
+            pass
     if clicked:
         await emit(
             client, crawl_id, "log", level="success",
@@ -527,14 +535,14 @@ async def main():
                         checks["horizontal_overflow"] = any(item["horizontal_overflow"] for item in checks["devices"].values())
                         checks["broken_images"] = max((item["broken_images"] for item in checks["devices"].values()), default=0)
                         await emit(client, crawl_id, "ui_checks", url=url, page=page_number, checks=checks)
+                        # Interleave one sitemap candidate before this page's links so a
+                        # large navigation list cannot starve sitemap discovery.
+                        if sitemap_queue and len(discovered_urls) < limit:
+                            await enqueue_discovered(sitemap_queue.popleft(), "sitemap")
                         for candidate in discovered["links"]:
                             if re.search(r"\.(pdf|zip|png|jpe?g|gif|svg|webp|mp4|mp3|css|js|xml|json)(\?|$)", candidate, re.I):
                                 continue
                             await enqueue_discovered(candidate, "same-origin link")
-                        # Add one sitemap candidate after each page so links and sitemap URLs
-                        # both get a chance within the selected maximum-page budget.
-                        if sitemap_queue and len(discovered_urls) < limit:
-                            await enqueue_discovered(sitemap_queue.popleft(), "sitemap")
                         records.append({"url": url, "title": title, "status": status, "checks": checks})
                         await emit(client, crawl_id, "page_done", url=url, page=page_number, total=limit, device=selected[-1], status=status, checks=checks, message=f"Completed page {page_number}")
                     except Exception as exc:
