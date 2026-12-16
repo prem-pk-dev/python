@@ -1,6 +1,6 @@
 export function createBinaryFixture(kind){
  if(kind==='png'){
-  const bytes=Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAY0lEQVR4nO3PQQ3AIADAQEAJUpCG9IngcVnSU9DOfe74s6UDXjWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgfXlKAWDU1yHDAAAAAElFTkSuQmCC'),c=>c.charCodeAt(0));
+  const bytes=Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAY0lEQVR4nO3PQQ3AIADAQEAJUpCG9IngcVnSU9DOfe74s6UDXjWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgfXlKAWDU1yHDAAAAAElFTkSuQmCC'),c=>c.charCodeAt(0));
   return {name:'audit-sample.png',mimeType:'image/png',bytes};
  }
  if(kind==='wav'){
