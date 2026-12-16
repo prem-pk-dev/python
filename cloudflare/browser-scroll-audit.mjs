@@ -12,7 +12,7 @@ export async function inspectScrollRegions(page,{signal}={}){
    if(Math.abs(distance)>2)regions.forEach((el,i)=>{
     const after=snapshot(el),position=getComputedStyle(el).position;
     if(position==='fixed'&&Math.abs(after.y-before[i].y)>3) findings.push({kind:'fixed_region_moved',tag:el.tagName,before:before[i],after,status:'NEEDS_REVIEW'});
-    if(after.bottom<0||after.y+after.height<0||after.x+after.width>innerWidth+2||after.x< -2)findings.push({kind:'region_outside_viewport',tag:el.tagName,before:before[i],after,status:'NEEDS_REVIEW'});
+    if(after.y+after.height<0||after.x+after.width>innerWidth+2||after.x< -2)findings.push({kind:'region_outside_viewport',tag:el.tagName,before:before[i],after,status:'NEEDS_REVIEW'});
    });
    return {status:Math.abs(distance)>2?'OBSERVED':'NOT_TESTED',distance,regions:regions.length,findings,coverage:'Root document scroll; immediate geometry only'};
   }finally{window.scrollTo({left:original.x,top:original.y,behavior:'instant'})}
