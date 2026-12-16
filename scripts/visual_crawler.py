@@ -337,10 +337,31 @@ async def auto_click_safe_controls(page, client, crawl_id, url, page_number, roo
                 message=f"Safe auto-click {clicked + 1}: {details['label'][:90]}",
                 url=url, page=page_number,
             )
-            await control.scroll_into_view_if_needed(timeout=2500)
+            # Retry only preflight checks, never an actual click with uncertain outcome.
+            recovery_used = False
+            try:
+                await control.scroll_into_view_if_needed(timeout=2500)
+                await control.click(trial=True, timeout=2500)
+            except Exception:
+                recovery_used = True
+                await page.wait_for_timeout(350)
+                await control.scroll_into_view_if_needed(timeout=2500)
+                await control.click(trial=True, timeout=2500)
+            current = await control.evaluate("""el => ({
+                label: [el.getAttribute('aria-label'), el.getAttribute('title'),
+                    el.labels ? [...el.labels].map(label => label.innerText).join(' ') : '',
+                    (el.getAttribute('aria-labelledby') || '').trim().split(' ').map(id => document.getElementById(id)?.innerText || '').join(' '),
+                    el.innerText, el.value, el.getAttribute('name')].filter(Boolean).join(' ').trim(),
+                tag: el.tagName.toLowerCase(), type: (el.getAttribute('type') || '').toLowerCase(),
+                inForm: !!el.closest('form')
+            })""")
+            if any(current[key] != details[key] for key in ("label", "tag", "type", "inForm")):
+                raise RuntimeError("Control changed during preflight; click cancelled.")
+            if normalize_url(page.url) != before_url:
+                raise RuntimeError("Page changed during preflight; click cancelled.")
             await control.click(timeout=2500, no_wait_after=True)
             clicked += 1
-            clicked_actions.append({"label": details["label"][:120], "role": details["role"] or details["tag"], "url_before": before_url, "interaction_status": "PASS", "functional_status": "NOT_TESTED", "reason": "Click completed; expected business outcome not verified."})
+            clicked_actions.append({"label": details["label"][:120], "role": details["role"] or details["tag"], "url_before": before_url, "recovery_used": recovery_used, "interaction_status": "PASS", "functional_status": "NOT_TESTED", "reason": "Click completed; expected business outcome not verified."})
             await page.wait_for_timeout(180)
             if page.is_closed():
                 break
