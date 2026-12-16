@@ -15,3 +15,7 @@ new_sqlite_classes = ["CrawlSessionHub"]
 
 [observability]
 enabled = false
+
+# Binding only; execution remains disabled until policy verification.
+[browser]
+binding = "AUDIT_BROWSER"
