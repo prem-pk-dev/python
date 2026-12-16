@@ -314,12 +314,13 @@ async def auto_click_safe_controls(page, client, crawl_id, url, page_number, roo
             )
             await control.click(timeout=2500, no_wait_after=True)
             clicked += 1
-            clicked_actions.append({"label": details["label"][:120], "role": details["role"] or details["tag"], "url_before": before_url})
+            clicked_actions.append({"label": details["label"][:120], "role": details["role"] or details["tag"], "url_before": before_url, "interaction_status": "PASS", "functional_status": "NOT_TESTED", "reason": "Click completed; expected business outcome not verified."})
             await page.wait_for_timeout(180)
             if page.is_closed():
                 break
             after_url = normalize_url(page.url)
             clicked_actions[-1]["url_after"] = after_url
+            await emit(client, crawl_id, "interaction_result", url=url, page=page_number, result=clicked_actions[-1])
             if after_url != before_url:
                 if same_origin_http_url(after_url, root_url):
                     navigated_urls.append(after_url)
