@@ -771,7 +771,7 @@ $('downloadAllBtn').onclick=async()=>{
 async function startLiveCrawl(){
  const b=$('crawlBtn');b.disabled=true;releaseCrawlMemory();liveDone=0;livePageTotal=Math.max(1,Number($('crawlPages').value)||1);
  $('liveLogs').innerHTML='';$('liveChecks').textContent='Waiting for first page…';$('liveBoot').style.display='block';
- $('liveBoot').innerHTML='<strong>Booting Chromium Runner…</strong>GitHub Actions runner is starting. This commonly takes 15–30 seconds.';
+ $('liveBoot').innerHTML='<strong>Booting Chromium Runner…</strong>Checking cloud browser availability. No GitHub Actions fallback.';
  $('liveFrame').style.display='none';$('liveProgress').style.width='0%';$('liveHttp').textContent='HTTP —';$('livePage').textContent='Page 0 of '+livePageTotal;autoFollowUrls=true;addCrawlLog('Dispatching live Playwright crawl…');
  try{
   const d=await api('/api/crawl/start',{method:'POST',body:JSON.stringify({url:$('crawlUrl').value,max_pages:Number($('crawlPages').value),devices:$('crawlDevices').value,screenshot_mode:$('crawlCapture').value})});activeWorkflowRunId=d.workflow_run_id||null;$('stopCrawlBtn').disabled=!activeWorkflowRunId;crawlStartedAt=Date.now();if(crawlTimer)clearInterval(crawlTimer);crawlTimer=setInterval(()=>{const elapsed=Math.floor((Date.now()-crawlStartedAt)/1000),eta=liveDone?Math.max(0,Math.round(elapsed/liveDone*(livePageTotal-liveDone))):null;$('crawlElapsed').textContent='Elapsed '+elapsed+'s · ETA '+(eta===null?'—':eta+'s')},1000);
@@ -989,9 +989,7 @@ if(url.pathname==="/api/crawl/stop"&&request.method==="POST"){if(!await authoriz
   const pages=Number(body.max_pages);if(!Number.isInteger(pages)||pages<1||pages>100)return json({error:"max_pages must be an integer from 1 to 100."},400);
   const allowedDevices=["Desktop","Tablet","Mobile","Desktop,Tablet,Mobile"];if(!allowedDevices.includes(body.devices))return json({error:"Select Desktop, Tablet, Mobile, or all three devices."},400);
   const devices=body.devices;const mode=["viewport","full_page","both"].includes(body.screenshot_mode)?body.screenshot_mode:null;if(!mode)return json({error:"screenshot_mode must be viewport, full_page, or both."},400);
-  const crawlId=crypto.randomUUID();
-  await github("actions/workflows/visual-crawler.yml/dispatches",env,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({ref:"main",inputs:{crawl_id:crawlId,target_url:target.href,max_pages:String(pages),devices,screenshot_mode:mode}})});
-  return json({accepted:true,crawl_id:crawlId,ws_url:(url.protocol==="https:"?"wss:":"ws:")+"//"+url.host+"/api/crawl/"+crawlId+"/ws",ws_token:await createWsToken(crawlId,env.DASHBOARD_PASSWORD),message:"Live visual crawl dispatched."});
+  return json({status:"BLOCKED",error:"Cloud browser execution is disabled pending free quota and privacy verification. No GitHub Actions fallback."},503);
  }catch(e){return json({error:e.message||"Could not start crawl."},400)}
 }
 const wsMatch=url.pathname.match(/^\/api\/crawl\/([0-9a-f-]+)\/ws$/i);
