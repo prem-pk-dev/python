@@ -364,6 +364,9 @@ async def auto_click_safe_controls(page, client, crawl_id, url, page_number, roo
                 expanded: el.getAttribute('aria-expanded'),
                 target: el.getAttribute('aria-controls')
             })""")
+            evidence_id = f"page{page_number}-interaction{attempt + 1}"
+            await capture_screenshot(client, crawl_id, page, url, page_number,
+                                     "Desktop", evidence_id + "-before", "interaction_before")
             await control.click(timeout=2500, no_wait_after=True)
             clicked += 1
             clicked_actions.append({"label": details["label"][:120], "role": details["role"] or details["tag"], "url_before": before_url, "recovery_used": recovery_used, "interaction_status": "PASS", "functional_status": "NOT_TESTED", "reason": "Click completed; expected business outcome not verified."})
@@ -384,6 +387,9 @@ async def auto_click_safe_controls(page, client, crawl_id, url, page_number, roo
                 # A verified UI contract is narrower than end-to-end functionality.
                 clicked_actions[-1]["reason"] = "Accessibility target visibility checked; business outcome not verified."
 
+            clicked_actions[-1]["evidence_id"] = evidence_id
+            await capture_screenshot(client, crawl_id, page, url, page_number,
+                                     "Desktop", evidence_id + "-after", "interaction_after")
             await emit(client, crawl_id, "interaction_result", url=url, page=page_number, result=clicked_actions[-1])
             if after_url != before_url:
                 if same_origin_http_url(after_url, root_url):
