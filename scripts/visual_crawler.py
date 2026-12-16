@@ -283,6 +283,7 @@ async def auto_click_safe_controls(page, client, crawl_id, url, page_number, roo
         if clicked >= max_clicks or page.is_closed():
             break
         control = controls.nth(index)
+        details = {}
         try:
             details = await control.evaluate("""el => {
                 const style = getComputedStyle(el), rect = el.getBoundingClientRect();
@@ -301,10 +302,19 @@ async def auto_click_safe_controls(page, client, crawl_id, url, page_number, roo
                 };
             }""")
             if not details["visible"] or details["disabled"]:
+                await emit(client, crawl_id, "interaction_result", url=url, page=page_number,
+                           result={"index": index, "label": details["label"][:120],
+                                   "interaction_status": "BLOCKED" if details["disabled"] else "NOT_TESTED",
+                                   "functional_status": "NOT_TESTED",
+                                   "reason": "Disabled control" if details["disabled"] else "Outside visible viewport"})
                 continue
             if not is_safe_interactive_label(
                 details["label"], details["tag"], details["type"], details["inForm"]
             ):
+                await emit(client, crawl_id, "interaction_result", url=url, page=page_number,
+                           result={"index": index, "label": details["label"][:120],
+                                   "interaction_status": "BLOCKED", "functional_status": "NOT_TESTED",
+                                   "reason": "Excluded by safe interaction policy"})
                 continue
             before_url = normalize_url(page.url)
             await emit(
@@ -327,6 +337,10 @@ async def auto_click_safe_controls(page, client, crawl_id, url, page_number, roo
                 # Return to the page under inspection; the navigated URL remains queued for its own pass.
                 await page.goto(before_url, wait_until="domcontentloaded", timeout=12000)
         except Exception as exc:
+            await emit(client, crawl_id, "interaction_result", url=url, page=page_number,
+                       result={"index": index, "label": details.get("label", "")[:120],
+                               "interaction_status": "BLOCKED", "functional_status": "NOT_TESTED",
+                               "reason": str(exc)[:150]})
             await emit(
                 client, crawl_id, "log", level="warning",
                 message=f"Safe auto-click skipped control {index + 1}: {str(exc)[:150]}",
