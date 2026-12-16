@@ -306,6 +306,7 @@ async def auto_click_safe_controls(page, client, crawl_id, url, page_number, roo
         index = attempt % count
         control = controls.nth(index)
         details = {}
+        evidence_id = f"page{page_number}-interaction{attempt + 1}"
         try:
             details = await control.evaluate("""el => {
                 const style = getComputedStyle(el), rect = el.getBoundingClientRect();
@@ -380,7 +381,6 @@ async def auto_click_safe_controls(page, client, crawl_id, url, page_number, roo
                 expanded: el.getAttribute('aria-expanded'),
                 target: el.getAttribute('aria-controls')
             })""")
-            evidence_id = f"page{page_number}-interaction{attempt + 1}"
             try:
                 before_state = await interaction_ui_state(page)
             except Exception:
@@ -428,8 +428,12 @@ async def auto_click_safe_controls(page, client, crawl_id, url, page_number, roo
                 # Return to the page under inspection; the navigated URL remains queued for its own pass.
                 await page.goto(before_url, wait_until="domcontentloaded", timeout=12000)
         except Exception as exc:
+            if not page.is_closed():
+                await capture_screenshot(client, crawl_id, page, url, page_number,
+                                         "Desktop", evidence_id + "-failure", "interaction_failure")
             await emit(client, crawl_id, "interaction_result", url=url, page=page_number,
                        result={"index": index, "label": details.get("label", "")[:120],
+                               "evidence_id": evidence_id,
                                "interaction_status": "BLOCKED", "functional_status": "NOT_TESTED",
                                "reason": str(exc)[:150]})
             await emit(
