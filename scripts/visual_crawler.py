@@ -289,7 +289,7 @@ async def auto_click_safe_controls(page, client, crawl_id, url, page_number, roo
                 const style = getComputedStyle(el), rect = el.getBoundingClientRect();
                 const visible = !!(rect.width && rect.height) && style.display !== 'none' &&
                     style.visibility !== 'hidden' && Number(style.opacity || 1) > 0 &&
-                    rect.bottom > 0 && rect.right > 0 && rect.top < innerHeight && rect.left < innerWidth;
+                    rect.bottom > rect.top && rect.right > rect.left;
                 return {
                     visible, disabled: !!el.disabled || el.getAttribute('aria-disabled') === 'true',
                     type: (el.getAttribute('type') || '').toLowerCase(),
@@ -306,7 +306,7 @@ async def auto_click_safe_controls(page, client, crawl_id, url, page_number, roo
                            result={"index": index, "label": details["label"][:120],
                                    "interaction_status": "BLOCKED" if details["disabled"] else "NOT_TESTED",
                                    "functional_status": "NOT_TESTED",
-                                   "reason": "Disabled control" if details["disabled"] else "Outside visible viewport"})
+                                   "reason": "Disabled control" if details["disabled"] else "Control hidden or has no rendered area"})
                 continue
             if not is_safe_interactive_label(
                 details["label"], details["tag"], details["type"], details["inForm"]
@@ -322,6 +322,7 @@ async def auto_click_safe_controls(page, client, crawl_id, url, page_number, roo
                 message=f"Safe auto-click {clicked + 1}: {details['label'][:90]}",
                 url=url, page=page_number,
             )
+            await control.scroll_into_view_if_needed(timeout=2500)
             await control.click(timeout=2500, no_wait_after=True)
             clicked += 1
             clicked_actions.append({"label": details["label"][:120], "role": details["role"] or details["tag"], "url_before": before_url, "interaction_status": "PASS", "functional_status": "NOT_TESTED", "reason": "Click completed; expected business outcome not verified."})
