@@ -787,7 +787,21 @@ async def main():
     parser.add_argument("--max-pages", type=int, default=50)
     parser.add_argument("--devices", default="Desktop,Tablet,Mobile")
     parser.add_argument("--screenshot-mode", choices=("viewport", "full_page", "both"), default="both")
+    parser.add_argument("--file-contracts", help="Local JSON file with explicitly approved per-URL contracts")
+    parser.add_argument("--authorize-file-tests", action="store_true")
     args = parser.parse_args()
+    file_contracts = {}
+    if args.file_contracts:
+        if not args.authorize_file_tests:
+            parser.error("File workflows require explicit authorization")
+        from pathlib import Path
+        with Path(args.file_contracts).open("rb") as stream:
+            raw = stream.read(262145)
+        if len(raw) > 262144:
+            parser.error("File contracts exceed size limit")
+        file_contracts = json.loads(raw)
+        if not isinstance(file_contracts, dict) or len(file_contracts) > 100:
+            parser.error("Expected at most 100 per-URL contracts")
 
     crawl_id = args.crawl_id
     start_url = normalize_url(args.url)
@@ -1004,6 +1018,17 @@ async def main():
                             }
                         except Exception as exc:
                             checks["file_audit"] = {"status": "BLOCKED", "reason": str(exc)[:200]}
+                        if url in file_contracts:
+                            try:
+                                from file_audit import run_file_workflow
+                                if page.url != url:
+                                    result = {"status": "BLOCKED", "reason": "Current page differs from approved URL"}
+                                else:
+                                    result = await run_file_workflow(page, file_contracts[url],
+                                                                     authorized=args.authorize_file_tests)
+                                checks["file_audit"]["workflow"] = result
+                            except Exception as exc:
+                                checks["file_audit"]["workflow"] = {"status": "BLOCKED", "reason": str(exc)[:200]}
                         # The full per-URL, per-state payload is retained only in this live browser session.
                         # Interleave one sitemap candidate before this page's links so a
                         # large navigation list cannot starve sitemap discovery.
