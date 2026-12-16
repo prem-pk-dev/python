@@ -221,6 +221,8 @@ def inspect_output(path, expected_format=None, expected_dimensions=None):
     kind = expected_format.lower().lstrip(".")
     if kind == "jpg":
         kind = "jpeg"
+    if kind in {"pdf","docx","xlsx","mp3","mp4"}:
+        return inspect_complex_output(path, kind)
     if kind not in {"png","jpeg","webp","wav","txt","csv"}:
         return {"status":"NOT_TESTED","reason":"No structural validator for requested format"}
     try:
@@ -260,5 +262,53 @@ def inspect_output(path, expected_format=None, expected_dimensions=None):
                 return {"status":"PASS" if rows else "FAIL","scope":"CSV parsing only","rows":rows}
             value = stream.read()
             return {"status":"PASS" if value and "\x00" not in value else "FAIL","scope":"UTF-8 text decoding"}
+    except Exception as exc:
+        return {"status":"FAIL","reason":str(exc)[:200]}
+
+
+def inspect_complex_output(path, kind):
+    import zipfile
+    import shutil
+    import subprocess
+    import json
+    try:
+        if not 0 < path.stat().st_size <= 20*1024*1024:
+            return {"status":"BLOCKED","reason":"Inspection size limit"}
+        if kind in {"docx","xlsx"}:
+            with zipfile.ZipFile(path) as archive:
+                entries = archive.infolist()
+                if len(entries)>2000 or sum(e.file_size for e in entries)>50*1024*1024:
+                    return {"status":"BLOCKED","reason":"Archive expansion limit"}
+                names = {e.filename for e in entries}
+                required = {"[Content_Types].xml", "_rels/.rels",
+                            "word/document.xml" if kind=="docx" else "xl/workbook.xml"}
+                if not required <= names or archive.testzip() is not None:
+                    return {"status":"FAIL","reason":"Missing package parts or invalid CRC"}
+                return {"status":"PASS","scope":"Office ZIP package structure and CRC only"}
+        if kind == "pdf":
+            from pypdf import PdfReader
+            reader = PdfReader(str(path), strict=True)
+            if reader.is_encrypted:
+                return {"status":"NOT_TESTED","reason":"Encrypted PDF"}
+            count = len(reader.pages)
+            return {"status":"PASS" if count else "FAIL","pages":count,
+                    "scope":"PDF page tree parsing only"}
+        executable = shutil.which("ffprobe")
+        if not executable:
+            return {"status":"NOT_TESTED","reason":"FFprobe unavailable"}
+        result = subprocess.run([executable,"-v","error","-protocol_whitelist","file",
+                                 "-show_format","-show_streams","-of","json",str(path)],
+                                capture_output=True,timeout=15,check=True)
+        data = json.loads(result.stdout)
+        formats = data.get("format",{}).get("format_name","").split(",")
+        streams = data.get("streams",[])
+        wanted = "audio" if kind=="mp3" else "video"
+        matched = kind in formats and any(s.get("codec_type")==wanted for s in streams)
+        return {"status":"PASS" if matched else "FAIL","scope":"Container and stream metadata only",
+                "formats":formats,"stream_count":len(streams)}
+    except ImportError:
+        return {"status":"NOT_TESTED","reason":"Optional parser unavailable"}
+    except subprocess.TimeoutExpired:
+        return {"status":"BLOCKED","reason":"Media probe timeout"}
     except Exception as exc:
         return {"status":"FAIL","reason":str(exc)[:200]}
