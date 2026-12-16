@@ -279,9 +279,15 @@ async def auto_click_safe_controls(page, client, crawl_id, url, page_number, roo
     clicked = 0
     navigated_urls = []
     clicked_actions = []
-    for index in range(count):
+    attempted = set()
+    reported = set()
+    for attempt in range(120):
         if clicked >= max_clicks or page.is_closed():
             break
+        count = min(await controls.count(), 60)
+        if not count:
+            break
+        index = attempt % count
         control = controls.nth(index)
         details = {}
         try:
@@ -301,6 +307,11 @@ async def auto_click_safe_controls(page, client, crawl_id, url, page_number, roo
                         el.innerText, el.value, el.getAttribute('name')].filter(Boolean).join(' ').trim()
                 };
             }""")
+            observation = (normalize_url(page.url), index, details["label"],
+                           details["visible"], details["disabled"])
+            if observation in reported:
+                continue
+            reported.add(observation)
             if not details["visible"] or details["disabled"]:
                 await emit(client, crawl_id, "interaction_result", url=url, page=page_number,
                            result={"index": index, "label": details["label"][:120],
@@ -317,6 +328,10 @@ async def auto_click_safe_controls(page, client, crawl_id, url, page_number, roo
                                    "reason": "Excluded by safe interaction policy"})
                 continue
             before_url = normalize_url(page.url)
+            identity = (before_url, index, details["label"], details["tag"], details["role"])
+            if identity in attempted:
+                continue
+            attempted.add(identity)
             await emit(
                 client, crawl_id, "log", level="info",
                 message=f"Safe auto-click {clicked + 1}: {details['label'][:90]}",
