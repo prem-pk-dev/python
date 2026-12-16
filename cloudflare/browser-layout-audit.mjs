@@ -12,6 +12,23 @@ export async function inspectViewportLayout(page){
    if(['fixed','sticky'].includes(s.position)&&(r.height>h*.6||r.right>w+2||r.left< -2))add('fixed_or_sticky_region',el,r);
    if(findings.length>=limit)break;
   }
+  // Screen only adjacent visible siblings in non-wrapping flex layouts.
+  for(const parent of nodes.slice(0,1000)){
+   if(findings.length>=limit)break;
+   const style=getComputedStyle(parent);
+   if(!['flex','inline-flex'].includes(style.display)||style.flexWrap!=='nowrap')continue;
+   const children=Array.from(parent.children).slice(0,50).filter(el=>{const r=el.getBoundingClientRect(),s=getComputedStyle(el);return r.width>0&&r.height>0&&r.bottom>0&&r.top<h&&s.visibility!=='hidden'&&s.position!=='absolute'&&s.position!=='fixed'});
+   const horizontal=style.flexDirection.startsWith('row');
+   const rects=children.map(el=>({el,r:el.getBoundingClientRect()})).sort((a,b)=>horizontal?a.r.left-b.r.left:a.r.top-b.r.top);
+   const gaps=[];
+   for(let i=1;i<rects.length;i++){
+    const a=rects[i-1].r,b=rects[i].r;
+    const ix=Math.min(a.right,b.right)-Math.max(a.left,b.left),iy=Math.min(a.bottom,b.bottom)-Math.max(a.top,b.top);
+    if(ix>2&&iy>2)add('possible_sibling_overlap',rects[i].el,b);
+    gaps.push(horizontal?b.left-a.right:b.top-a.bottom);
+   }
+   if(gaps.length>=3&&Math.min(...gaps)>=0&&Math.max(...gaps)-Math.min(...gaps)>16)add('variable_sibling_spacing',parent,parent.getBoundingClientRect());
+  }
   return {status:'OBSERVED',viewport:{width:w,height:h},documentOverflow:document.documentElement.scrollWidth>w+2,findings,scannedLimit:3000,findingsLimit:limit,functionalStatus:'NOT_TESTED'};
  });
 }
