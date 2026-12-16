@@ -359,6 +359,11 @@ async def auto_click_safe_controls(page, client, crawl_id, url, page_number, roo
                 raise RuntimeError("Control changed during preflight; click cancelled.")
             if normalize_url(page.url) != before_url:
                 raise RuntimeError("Page changed during preflight; click cancelled.")
+            # Infer only an explicit accessibility contract, not business success.
+            contract = await control.evaluate("""el => ({
+                expanded: el.getAttribute('aria-expanded'),
+                target: el.getAttribute('aria-controls')
+            })""")
             await control.click(timeout=2500, no_wait_after=True)
             clicked += 1
             clicked_actions.append({"label": details["label"][:120], "role": details["role"] or details["tag"], "url_before": before_url, "recovery_used": recovery_used, "interaction_status": "PASS", "functional_status": "NOT_TESTED", "reason": "Click completed; expected business outcome not verified."})
@@ -367,6 +372,18 @@ async def auto_click_safe_controls(page, client, crawl_id, url, page_number, roo
                 break
             after_url = normalize_url(page.url)
             clicked_actions[-1]["url_after"] = after_url
+            target = contract.get("target") or ""
+            if (after_url == before_url and contract.get("expanded") in ("true", "false")
+                    and target and len(target) <= 120
+                    and all(ch.isascii() and (ch.isalnum() or ch in "_-") for ch in target)):
+                from functional_checks import verify
+                expectation = {"kind": "visible" if contract["expanded"] == "false" else "hidden",
+                               "selector": '[id="' + target + '"]', "value": target}
+                outcome = await verify(page, expectation)
+                clicked_actions[-1]["ui_assertion"] = outcome
+                # A verified UI contract is narrower than end-to-end functionality.
+                clicked_actions[-1]["reason"] = "Accessibility target visibility checked; business outcome not verified."
+
             await emit(client, crawl_id, "interaction_result", url=url, page=page_number, result=clicked_actions[-1])
             if after_url != before_url:
                 if same_origin_http_url(after_url, root_url):
