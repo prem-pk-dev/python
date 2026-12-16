@@ -13,6 +13,7 @@ class Evidence:
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=False)
         self.pages = []
+        self.file_evidence = []
         self.terminal = None
         self.sequence = 0
 
@@ -25,6 +26,8 @@ class Evidence:
             name = f"evidence-{self.sequence:06d}.jpg"
             (self.directory / name).write_bytes(base64.b64decode(image, validate=True))
             event["evidence"] = name
+            if str(event.get("mode", "")).startswith("file_"):
+                self.file_evidence.append({k: event.get(k) for k in ("url","page","device","mode","evidence")})
         if event_type == "frame":
             return
         with (self.directory / "events.jsonl").open("a", encoding="utf-8") as stream:
@@ -35,7 +38,11 @@ class Evidence:
             self.terminal = event_type
 
     def finish(self):
+        workflows = [{"url": page.get("url"), "result": page.get("checks", {}).get("file_audit", {}).get("workflow")} for page in self.pages]
+        workflows = [item for item in workflows if item["result"] is not None]
         result = {
+            "file_workflows": workflows,
+            "file_evidence": self.file_evidence,
             "execution": self.terminal or "interrupted",
             "pages": self.pages,
             "functional_verification": "NOT_TESTED",
