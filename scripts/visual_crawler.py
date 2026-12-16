@@ -680,6 +680,20 @@ async def collect_full_page_audit(
             }""")
         except Exception as exc:
             viewport_checks[device]["scroll_behavior"] = {"status": "NOT_TESTED", "reason": str(exc)[:150]}
+        # Keep annotations separate from the live DOM and original evidence.
+        try:
+            warnings = viewport_checks[device]["layout_warnings"]
+            boxes = [(kind, item["bounds"]) for kind in
+                     ("text_clipping", "small_touch_targets", "viewport_overflow_elements")
+                     for item in warnings.get(kind, [])][:30]
+            if boxes:
+                # Geometry was sampled before the scroll probe; refresh only when
+                # the original scroll position has settled in a future capture.
+                viewport_checks[device]["annotation_candidates"] = [
+                    {"kind": kind, "bounds": bounds} for kind, bounds in boxes
+                ]
+        except Exception:
+            viewport_checks[device]["annotation_candidates"] = []
     await page.set_viewport_size(DEVICES["Desktop"])
     nav_timing = await page.evaluate("""() => {
         const n=performance.getEntriesByType('navigation')[0];
