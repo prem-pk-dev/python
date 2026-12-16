@@ -12,3 +12,6 @@ tag = "v1"
 # SQLite-backed namespace is required for Workers Free compatibility.
 # Application code intentionally performs no state.storage or SQL operations.
 new_sqlite_classes = ["CrawlSessionHub"]
+
+[observability]
+enabled = false
