@@ -383,3 +383,59 @@ async def discover_processing_controls(page):
             candidates.append({**control,"roles":roles,"status":"NEEDS_REVIEW",
                                "reason":"Heuristic label or download attribute; identity and intent require validation"})
     return candidates[:60]
+
+
+async def run_file_workflow(page, contract, *, authorized=False):
+    """Run an explicitly approved per-tool contract; never click discovery guesses."""
+    from urllib.parse import urlsplit
+    results = {}
+    def finish(status, reason):
+        return {"status":status,"reason":reason,"stages":results}
+    if not authorized or not isinstance(contract,dict):
+        return finish("BLOCKED","Explicit workflow authorization required")
+    required = ("origin","input","success","download","expected_format")
+    if any(not isinstance(contract.get(k),str) or not contract[k].strip() for k in required):
+        return finish("NOT_TESTED","Incomplete workflow contract")
+    def same_origin():
+        def key(url):
+            p=urlsplit(url)
+            return (p.scheme,p.hostname,p.port or (443 if p.scheme=="https" else 80))
+        return key(page.url)==key(contract["origin"])
+    try:
+        if not same_origin():
+            return finish("BLOCKED","Unexpected origin")
+        baseline = await processing_baseline(page,contract["success"])
+        if baseline:
+            return finish("NOT_TESTED","Pre-existing success signal")
+        results["selection"] = await upload_sample(page,contract["input"],authorized=True,
+                                                   expected_origin=contract["origin"])
+        if results["selection"]["status"]!="PASS":
+            return finish(results["selection"]["status"],"Selection not verified")
+        if contract.get("process"):
+            control=page.locator(contract["process"])
+            if not same_origin() or await control.count()!=1 or not await control.is_visible():
+                return finish("BLOCKED","Processing control or origin not verified")
+            await control.click(trial=True,timeout=5000)
+            if not same_origin():
+                return finish("BLOCKED","Origin changed")
+            await control.click(timeout=5000)
+            results["process_click"]={"status":"PASS","scope":"interaction only"}
+        results["processing"]=await observe_processing(page,success_selector=contract["success"],
+            error_selector=contract.get("error"),busy_selector=contract.get("busy"),
+            timeout_ms=contract.get("timeout_ms",30000),baseline_success=baseline)
+        if results["processing"]["status"]!="PASS":
+            return finish(results["processing"]["status"],"Processing completion not verified")
+        results["download"]=await verify_download(page,contract["download"],authorized=True,
+            expected_origin=contract["origin"],expected_format=contract["expected_format"],
+            expected_dimensions=contract.get("expected_dimensions"),expected_content=contract.get("expected_content"))
+        d=results["download"]
+        statuses=[d["status"]]
+        for key in ("format_integrity","content_correctness"):
+            value=d.get(key,{})
+            statuses.append(value.get("status","NOT_TESTED") if isinstance(value,dict) else "NOT_TESTED")
+        for status in ("FAIL","BLOCKED","NOT_TESTED"):
+            if status in statuses:
+                return finish(status,"Output verification incomplete or failed")
+        return finish("PASS","All configured selection, completion and output checks passed")
+    except Exception as exc:
+        return finish("BLOCKED",str(exc)[:200])
