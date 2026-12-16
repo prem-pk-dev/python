@@ -52,4 +52,44 @@ def synthetic_fixture(kind):
             audio.setframerate(8000)
             audio.writeframes(b"\x00\x00" * 8000)
         return {"name":"audit-sample.wav","mimeType":"audio/wav","buffer":out.getvalue()}
+    if kind in {"mp3", "mp4"}:
+        import shutil
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        executable = shutil.which("ffmpeg")
+        if not executable:
+            raise RuntimeError("FFmpeg unavailable; media fixture not generated")
+        with tempfile.TemporaryDirectory(prefix="audit-fixture-") as folder:
+            target = Path(folder) / ("audit-sample." + kind)
+            args = (["-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono", "-c:a", "libmp3lame"]
+                    if kind == "mp3" else
+                    ["-f", "lavfi", "-i", "color=c=blue:s=64x64:r=10", "-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            subprocess.run([executable, "-nostdin", "-v", "error", *args, "-t", "1", str(target)],
+                           check=True, timeout=15, capture_output=True)
+            if not 0 < target.stat().st_size <= 1024 * 1024:
+                raise ValueError("Media fixture size outside permitted bounds")
+            return {"name":target.name,"mimeType":"audio/mpeg" if kind=="mp3" else "video/mp4",
+                    "buffer":target.read_bytes()}
     raise ValueError("Unsupported synthetic fixture type")
+
+
+def select_fixture(accept):
+    """Select only a supported synthetic format; never guess unsupported formats."""
+    formats = {
+        "png": (".png", "image/png"), "jpeg": (".jpg", ".jpeg", "image/jpeg"),
+        "csv": (".csv", "text/csv"), "txt": (".txt", "text/plain"),
+        "pdf": (".pdf", "application/pdf"),
+        "docx": (".docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        "xlsx": (".xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        "wav": (".wav", "audio/wav", "audio/x-wav"),
+        "mp3": (".mp3", "audio/mpeg"), "mp4": (".mp4", "video/mp4"),
+    }
+    tokens = {token.strip().lower() for token in (accept or "").split(",") if token.strip()}
+    if not tokens or "*/*" in tokens:
+        return "txt"
+    for kind, aliases in formats.items():
+        if any(alias in tokens or ("/" in alias and alias.split("/")[0] + "/*" in tokens)
+               for alias in aliases):
+            return kind
+    return None
