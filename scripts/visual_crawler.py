@@ -664,6 +664,7 @@ async def main():
                     try:
                         preview_task = asyncio.create_task(live_preview(client, crawl_id, page, {"url": url, "page": page_number, "device": selected[0]}))
                         response = await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                        status = response.status if response else None
                         await validate_public_url(page.url)
                         if not same_origin_http_url(page.url, root_origin):
                             raise ValueError("Cross-origin navigation was blocked during the crawl.")
