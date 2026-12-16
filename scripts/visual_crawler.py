@@ -651,6 +651,35 @@ async def collect_full_page_audit(
                 }
             };
         }""")
+        # Observe actual scroll movement without assuming every header must stay fixed.
+        try:
+            viewport_checks[device]["scroll_behavior"] = await page.evaluate("""async () => {
+                const root = document.scrollingElement;
+                const original = root.scrollTop;
+                const regions = [...document.querySelectorAll('header,aside,nav,[role="banner"],[role="complementary"]')]
+                    .filter(el => ['fixed','sticky'].includes(getComputedStyle(el).position)).slice(0,20);
+                const snapshot = () => regions.map(el => {
+                    const r = el.getBoundingClientRect();
+                    return {tag: el.tagName.toLowerCase(), position: getComputedStyle(el).position,
+                        top: Math.round(r.top), bottom: Math.round(r.bottom), height: Math.round(r.height)};
+                });
+                const wait = () => new Promise(resolve => setTimeout(resolve, 200));
+                try {
+                    root.scrollTop = 0;
+                    await wait();
+                    const before = snapshot(), start = root.scrollTop;
+                    root.scrollTop = Math.min(600, Math.max(0, root.scrollHeight-root.clientHeight));
+                    await wait();
+                    const after = snapshot(), end = root.scrollTop;
+                    return {status: end-start >= 50 ? 'OBSERVED' : 'NOT_TESTED',
+                        scroll_delta: end-start, before, after,
+                        warnings: end-start >= 50 ? after.flatMap((r,i) =>
+                            r.position === 'fixed' && Math.abs(r.top-before[i].top)>4
+                            ? [{region:i, reason:'fixed_region_moved', status:'NEEDS_REVIEW'}] : []) : []};
+                } finally { root.scrollTop = original; }
+            }""")
+        except Exception as exc:
+            viewport_checks[device]["scroll_behavior"] = {"status": "NOT_TESTED", "reason": str(exc)[:150]}
     await page.set_viewport_size(DEVICES["Desktop"])
     nav_timing = await page.evaluate("""() => {
         const n=performance.getEntriesByType('navigation')[0];
