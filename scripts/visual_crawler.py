@@ -268,6 +268,22 @@ async def scroll_page_for_full_capture(page, max_steps=120):
         await page.wait_for_timeout(350)
 
 
+async def interaction_ui_state(page):
+    """Bounded structural observation, not proof of business success."""
+    return await page.evaluate("""() => {
+        const visible = el => !!(el.getClientRects().length) &&
+            getComputedStyle(el).visibility !== 'hidden';
+        return {
+            dialogs: [...document.querySelectorAll('dialog,[role="dialog"]')].filter(visible).length,
+            expanded: document.querySelectorAll('[aria-expanded="true"]').length,
+            selected: document.querySelectorAll('[aria-selected="true"]').length,
+            checked: document.querySelectorAll(':checked,[aria-checked="true"]').length,
+            alerts: [...document.querySelectorAll('[role="alert"]')].filter(visible).length,
+            controls: document.querySelectorAll('button,[role="button"],input,select').length
+        };
+    }""")
+
+
 async def auto_click_safe_controls(page, client, crawl_id, url, page_number, root_url, max_clicks=24):
     """Click a bounded set of visible, non-form UI controls; never submit or leave origin."""
     selector = "button,[role='tab'],input[type='checkbox'],input[type='radio'],[role='switch'],[aria-pressed]"
@@ -365,6 +381,10 @@ async def auto_click_safe_controls(page, client, crawl_id, url, page_number, roo
                 target: el.getAttribute('aria-controls')
             })""")
             evidence_id = f"page{page_number}-interaction{attempt + 1}"
+            try:
+                before_state = await interaction_ui_state(page)
+            except Exception:
+                before_state = None
             await capture_screenshot(client, crawl_id, page, url, page_number,
                                      "Desktop", evidence_id + "-before", "interaction_before")
             await control.click(timeout=2500, no_wait_after=True)
@@ -388,6 +408,17 @@ async def auto_click_safe_controls(page, client, crawl_id, url, page_number, roo
                 clicked_actions[-1]["reason"] = "Accessibility target visibility checked; business outcome not verified."
 
             clicked_actions[-1]["evidence_id"] = evidence_id
+            try:
+                after_state = await interaction_ui_state(page)
+                clicked_actions[-1]["ui_state"] = {
+                    "before": before_state, "after": after_state,
+                    "changed": [key for key in after_state if before_state is not None
+                                and before_state.get(key) != after_state[key]],
+                    "status": "OBSERVED" if before_state is not None else "NOT_TESTED"
+                }
+            except Exception:
+                clicked_actions[-1]["ui_state"] = {"status": "NOT_TESTED"}
+
             await capture_screenshot(client, crawl_id, page, url, page_number,
                                      "Desktop", evidence_id + "-after", "interaction_after")
             await emit(client, crawl_id, "interaction_result", url=url, page=page_number, result=clicked_actions[-1])
