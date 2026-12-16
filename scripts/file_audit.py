@@ -130,3 +130,38 @@ async def upload_sample(page, selector, *, authorized=False, expected_origin=Non
                 "reason":"File selection observed" if matched else "Input may have been reset by application"}
     except Exception as exc:
         return {"status":"BLOCKED","reason":str(exc)[:200],"processing_status":"NOT_TESTED"}
+
+
+async def observe_processing(page, *, success_selector, error_selector=None,
+                             busy_selector=None, timeout_ms=30000, baseline_success=False):
+    """Observe explicit application signals; never infer output validity from UI."""
+    import asyncio
+    import time
+    if not success_selector or baseline_success:
+        return {"status":"NOT_TESTED","reason":"Fresh success signal required"}
+    timeout_ms = max(1000, min(int(timeout_ms), 60000))
+    started = time.monotonic()
+    busy_seen = False
+    try:
+        while (time.monotonic()-started)*1000 < timeout_ms:
+            if error_selector and await page.locator(error_selector).first.is_visible():
+                return {"status":"FAIL","reason":"Configured error signal visible",
+                        "busy_observed":busy_seen}
+            if busy_selector and await page.locator(busy_selector).first.is_visible():
+                busy_seen = True
+            elif await page.locator(success_selector).first.is_visible():
+                return {"status":"PASS","scope":"configured UI completion signal only",
+                        "busy_observed":busy_seen,"output_integrity":"NOT_TESTED",
+                        "elapsed_ms":round((time.monotonic()-started)*1000)}
+            await asyncio.sleep(0.25)
+        return {"status":"NOT_TESTED","reason":"Completion not observed within timeout",
+                "busy_observed":busy_seen,"output_integrity":"NOT_TESTED"}
+    except Exception as exc:
+        return {"status":"BLOCKED","reason":str(exc)[:200]}
+
+
+async def processing_baseline(page, success_selector):
+    """Call before selecting a file to reject pre-existing completion signals."""
+    if not success_selector:
+        return True
+    return await page.locator(success_selector).first.is_visible()
