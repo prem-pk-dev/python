@@ -167,7 +167,7 @@ async def processing_baseline(page, success_selector):
     return await page.locator(success_selector).first.is_visible()
 
 
-async def verify_download(page, selector, *, authorized=False, expected_origin=None, expected_format=None, expected_dimensions=None):
+async def verify_download(page, selector, *, authorized=False, expected_origin=None, expected_format=None, expected_dimensions=None, expected_content=None):
     """Verify an explicitly configured download, without opening or executing it."""
     import hashlib
     from urllib.parse import urlsplit
@@ -200,7 +200,7 @@ async def verify_download(page, selector, *, authorized=False, expected_origin=N
         return {"status":"PASS","scope":"download completed and nonempty",
                 "filename":download.suggested_filename,"bytes":size,
                 "sha256":digest.hexdigest(),"format_integrity":inspect_output(path, expected_format, expected_dimensions),
-                "content_correctness":"NOT_TESTED"}
+                "content_correctness":compare_output(path, expected_content)}
     except Exception as exc:
         return {"status":"NOT_TESTED","reason":str(exc)[:200]}
     finally:
@@ -312,3 +312,44 @@ def inspect_complex_output(path, kind):
         return {"status":"BLOCKED","reason":"Media probe timeout"}
     except Exception as exc:
         return {"status":"FAIL","reason":str(exc)[:200]}
+
+
+def compare_output(path, expected):
+    """Compare explicitly supplied expectations, not guessed business requirements."""
+    if expected is None:
+        return {"status":"NOT_TESTED","reason":"No content expectation configured"}
+    try:
+        if not isinstance(expected, dict) or not 0 < path.stat().st_size <= 20*1024*1024:
+            return {"status":"BLOCKED","reason":"Invalid expectation or file size"}
+        kind = expected.get("kind")
+        if kind == "text_exact":
+            actual = path.read_text(encoding="utf-8-sig")
+            matched = actual == expected["text"]
+        elif kind == "csv_rows":
+            with path.open("r",encoding="utf-8-sig",newline="") as stream:
+                actual = list(csv.reader(stream,strict=True))
+            matched = actual == expected["rows"]
+        elif kind == "image_pixels":
+            import warnings
+            from PIL import ImageChops
+            reference = synthetic_fixture(expected["fixture"])
+            if not reference["mimeType"].startswith("image/"):
+                return {"status":"BLOCKED","reason":"Reference must be an image fixture"}
+            tolerance = float(expected.get("max_mean_error",0))
+            if not 0 <= tolerance <= 255:
+                return {"status":"BLOCKED","reason":"Invalid pixel tolerance"}
+            with warnings.catch_warnings():
+                warnings.simplefilter("error",Image.DecompressionBombWarning)
+                with Image.open(path) as actual_image, Image.open(io.BytesIO(reference["buffer"])) as reference_image:
+                    if actual_image.size != reference_image.size:
+                        return {"status":"FAIL","reason":"Reference dimensions differ"}
+                    from PIL import ImageStat
+                    diff = ImageChops.difference(actual_image.convert("RGB"),reference_image.convert("RGB"))
+                    error = sum(ImageStat.Stat(diff).mean)/3
+            return {"status":"PASS" if error <= tolerance else "FAIL",
+                    "scope":"RGB mean absolute pixel error","actual_error":error,"threshold":tolerance}
+        else:
+            return {"status":"NOT_TESTED","reason":"Unsupported comparison contract"}
+        return {"status":"PASS" if matched else "FAIL","scope":kind}
+    except Exception as exc:
+        return {"status":"BLOCKED","reason":str(exc)[:200]}
