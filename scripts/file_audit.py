@@ -353,3 +353,33 @@ def compare_output(path, expected):
         return {"status":"PASS" if matched else "FAIL","scope":kind}
     except Exception as exc:
         return {"status":"BLOCKED","reason":str(exc)[:200]}
+
+
+async def discover_processing_controls(page):
+    """Read-only heuristic discovery. Candidates are not permission to click."""
+    import re
+    controls = await page.locator('button,a[href],[role="button"],input[type="submit"]').evaluate_all("""els =>
+        els.slice(0,300).map((el,index) => {
+            const r=el.getBoundingClientRect(), s=getComputedStyle(el);
+            return {index, label:(el.getAttribute('aria-label') || el.innerText || el.value || el.title || '').trim().slice(0,160),
+                visible:!!(r.width && r.height && s.visibility !== 'hidden' && s.display !== 'none'),
+                disabled:!!el.disabled || el.getAttribute('aria-disabled')==='true',
+                download:el.hasAttribute('download'), tag:el.tagName.toLowerCase()};
+        })""")
+    patterns = {
+        "upload": r"\b(upload|choose file|select file|browse files?)\b|फ़ाइल चुनें|अपलोड",
+        "process": r"\b(convert|compress|resize|process|merge|split|extract|optimi[sz]e)\b|कन्वर्ट|प्रोसेस",
+        "download": r"\b(download|save output|export)\b|डाउनलोड",
+    }
+    blocked = re.compile(r"\b(delete|remove|purchase|pay|subscribe|publish|send|share|install|checkout|account)\b",re.I)
+    candidates = []
+    for control in controls:
+        if not control["visible"] or control["disabled"] or blocked.search(control["label"]):
+            continue
+        roles = [role for role,pattern in patterns.items() if re.search(pattern,control["label"],re.I)]
+        if control["download"] and "download" not in roles:
+            roles.append("download")
+        if roles:
+            candidates.append({**control,"roles":roles,"status":"NEEDS_REVIEW",
+                               "reason":"Heuristic label or download attribute; identity and intent require validation"})
+    return candidates[:60]
