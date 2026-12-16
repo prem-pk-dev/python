@@ -165,3 +165,49 @@ async def processing_baseline(page, success_selector):
     if not success_selector:
         return True
     return await page.locator(success_selector).first.is_visible()
+
+
+async def verify_download(page, selector, *, authorized=False, expected_origin=None):
+    """Verify an explicitly configured download, without opening or executing it."""
+    import hashlib
+    from urllib.parse import urlsplit
+    def origin(url):
+        p = urlsplit(url)
+        return (p.scheme, p.hostname, p.port or (443 if p.scheme == "https" else 80))
+    if not authorized or not expected_origin or origin(page.url) != origin(expected_origin):
+        return {"status":"BLOCKED","reason":"Download authorization and matching origin required"}
+    download = None
+    try:
+        control = page.locator(selector)
+        if await control.count() != 1 or not await control.is_visible():
+            return {"status":"NOT_TESTED","reason":"Unique visible download control required"}
+        await control.click(trial=True, timeout=5000)
+        if origin(page.url) != origin(expected_origin):
+            return {"status":"BLOCKED","reason":"Page origin changed"}
+        async with page.expect_download(timeout=15000) as event:
+            await control.click(timeout=5000)
+        download = await event.value
+        import asyncio
+        path = await asyncio.wait_for(download.path(), timeout=30)
+        size = path.stat().st_size
+        if not 0 < size <= 20 * 1024 * 1024:
+            return {"status":"FAIL" if size == 0 else "BLOCKED",
+                    "reason":"Empty file or inspection size limit exceeded","bytes":size}
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(65536), b""):
+                digest.update(chunk)
+        return {"status":"PASS","scope":"download completed and nonempty",
+                "filename":download.suggested_filename,"bytes":size,
+                "sha256":digest.hexdigest(),"format_integrity":"NOT_TESTED",
+                "content_correctness":"NOT_TESTED"}
+    except Exception as exc:
+        return {"status":"NOT_TESTED","reason":str(exc)[:200]}
+    finally:
+        if download is not None:
+            try:
+                import asyncio
+                await asyncio.wait_for(download.cancel(), timeout=5)
+                await asyncio.wait_for(download.delete(), timeout=5)
+            except Exception:
+                pass
