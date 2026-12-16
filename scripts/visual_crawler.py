@@ -586,6 +586,35 @@ async def collect_full_page_audit(
                     overflowElements.push({...item, status: 'NEEDS_REVIEW'});
                 }
             }
+            const spacingWarnings = [];
+            const fixedRegionWarnings = [];
+            const regions = [...document.querySelectorAll('header,nav,aside,[role="banner"],[role="navigation"],[role="complementary"]')].filter(visible).slice(0,30);
+            for (const el of regions) {
+                const r = rectOf(el), style = getComputedStyle(el);
+                if (!['sticky','fixed'].includes(style.position)) continue;
+                const reasons = [];
+                if (r.top < -2) reasons.push('region_above_viewport');
+                if (r.height > innerHeight && !['auto','scroll'].includes(style.overflowY))
+                    reasons.push('oversized_region_without_own_scroll');
+                if (r.left < -2 || r.right > innerWidth + 2) reasons.push('horizontal_region_overflow');
+                if (reasons.length) fixedRegionWarnings.push({element: el.tagName.toLowerCase(),
+                    position: style.position, reasons, status: 'NEEDS_REVIEW'});
+            }
+            for (const parent of [...document.querySelectorAll('main,section,nav,aside,ul')].slice(0,100)) {
+                if (spacingWarnings.length >= 25) break;
+                const style = getComputedStyle(parent);
+                if (style.display !== 'flex' || style.flexWrap !== 'nowrap' ||
+                    !['row','column'].includes(style.flexDirection)) continue;
+                const children = [...parent.children].filter(visible).slice(0,20);
+                if (children.length < 4) continue;
+                const axis = style.flexDirection === 'row' ? 'horizontal' : 'vertical';
+                const rects = children.map(rectOf).sort((a,b) => axis === 'horizontal' ? a.left-b.left : a.top-b.top);
+                const gaps = rects.slice(1).map((r,i) => Math.round(axis === 'horizontal' ? r.left-rects[i].right : r.top-rects[i].bottom));
+                if (gaps.some(g => g < 0)) continue;
+                const min = Math.min(...gaps), max = Math.max(...gaps);
+                if (max-min >= 16 && max >= 2*Math.max(min,1)) spacingWarnings.push({
+                    element: parent.tagName.toLowerCase(), axis, gaps_px: gaps, status: 'NEEDS_REVIEW'});
+            }
             const title=document.querySelector('title')?.textContent?.trim() || '';
             const description=document.querySelector('meta[name="description"]')?.content?.trim() || '';
             const headings=[...document.querySelectorAll('h1')].map(h=>h.innerText.trim()).filter(Boolean);
@@ -599,6 +628,8 @@ async def collect_full_page_audit(
                 layout_warnings: {
                     clipped: clippingWarnings,
                     text_clipping: textClipping,
+                    inconsistent_spacing: spacingWarnings,
+                    fixed_region_warnings: fixedRegionWarnings,
                     small_touch_targets: smallTargets,
                     viewport_overflow_elements: overflowElements,
                     sample_limit: 100,
