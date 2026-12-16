@@ -53,7 +53,11 @@ def main():
     parser.add_argument("--devices", default="Desktop,Tablet,Mobile")
     parser.add_argument("--screenshot-mode", choices=("viewport","full_page","both"), default="both")
     parser.add_argument("--authorized", action="store_true", required=True)
+    parser.add_argument("--file-contracts", type=Path)
+    parser.add_argument("--authorize-file-tests", action="store_true")
     args = parser.parse_args()
+    if args.file_contracts and not args.authorize_file_tests:
+        parser.error("File workflows require explicit authorization")
     import visual_crawler
     evidence = Evidence(args.output)
     run_id = uuid.uuid4().hex
@@ -62,6 +66,8 @@ def main():
     sys.argv = [original_argv[0], "--crawl-id", run_id, "--url", args.url,
                 "--max-pages", str(args.max_pages), "--devices", args.devices,
                 "--screenshot-mode", args.screenshot_mode]
+    if args.file_contracts:
+        sys.argv.extend(["--file-contracts", str(args.file_contracts), "--authorize-file-tests"])
     try:
         asyncio.run(visual_crawler.main())
     except BaseException:
