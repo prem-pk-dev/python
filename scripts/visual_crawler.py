@@ -284,7 +284,7 @@ async def interaction_ui_state(page):
     }""")
 
 
-async def auto_click_safe_controls(page, client, crawl_id, url, page_number, root_url, max_clicks=24):
+async def auto_click_safe_controls(page, client, crawl_id, url, page_number, root_url, max_clicks=24, error_counters=None):
     """Click a bounded set of visible, non-form UI controls; never submit or leave origin."""
     selector = "button,[role='tab'],input[type='checkbox'],input[type='radio'],[role='switch'],[aria-pressed]"
     controls = page.locator(selector)
@@ -387,6 +387,7 @@ async def auto_click_safe_controls(page, client, crawl_id, url, page_number, roo
                 before_state = None
             await capture_screenshot(client, crawl_id, page, url, page_number,
                                      "Desktop", evidence_id + "-before", "interaction_before")
+            error_before = {key: counter[0] for key, counter in (error_counters or {}).items()}
             await control.click(timeout=2500, no_wait_after=True)
             clicked += 1
             clicked_actions.append({"label": details["label"][:120], "role": details["role"] or details["tag"], "url_before": before_url, "recovery_used": recovery_used, "interaction_status": "PASS", "functional_status": "NOT_TESTED", "reason": "Click completed; expected business outcome not verified."})
@@ -408,6 +409,12 @@ async def auto_click_safe_controls(page, client, crawl_id, url, page_number, roo
                 clicked_actions[-1]["reason"] = "Accessibility target visibility checked; business outcome not verified."
 
             clicked_actions[-1]["evidence_id"] = evidence_id
+            clicked_actions[-1]["error_window"] = {
+                "counts": {key: max(0, counter[0] - error_before[key])
+                           for key, counter in (error_counters or {}).items()},
+                "status": "OBSERVED" if error_counters else "NOT_TESTED",
+                "attribution": "Temporal correlation only; delayed errors may be missed."
+            }
             try:
                 after_state = await interaction_ui_state(page)
                 clicked_actions[-1]["ui_state"] = {
@@ -797,7 +804,9 @@ async def main():
                             message=f"Full audit · page load state · {url}",
                         )
                         clicked_count, clicked_navigation_urls, clicked_actions = await auto_click_safe_controls(
-                            page, client, crawl_id, url, page_number, root_origin
+                            page, client, crawl_id, url, page_number, root_origin,
+                            error_counters={"console": console_error_total, "javascript": page_error_total,
+                                            "http_errors": failed_network_total}
                         )
                         for clicked_url in clicked_navigation_urls:
                             await enqueue_discovered(clicked_url, "safe interaction navigation")
