@@ -1,3 +1,4 @@
+import {recoverDiscovery} from './browser-recovery.mjs';
 import {verifyWithEvidence} from './browser-functional-evidence.mjs';
 import {runWorkerBrowserAudit} from './browser-run-execution.mjs';
 import {explorePages} from './browser-explorer.mjs';
@@ -15,7 +16,10 @@ export async function runAuditPipeline(env,{target,authorized=false,signal,budge
     await emit(event);
     if(event.status!=='OBSERVED'||activeSignal.aborted)return;
     try{
-     const controls=await discoverInteractiveControls(page);
+     const discovery=await recoverDiscovery(()=>discoverInteractiveControls(page),{signal:activeSignal});
+     if(discovery.status!=='OBSERVED')evidenceIncomplete=true;
+     const controls=discovery.value??[];
+     await emit({type:'discovery_recovery',url:page.url(),status:discovery.status,attempts:discovery.attempts});
      await emit({type:'control_inventory',url:page.url(),controls,functionalStatus:'NOT_TESTED'});
      if(authorizeUiTests===true){
       const currentUrl=page.url();
