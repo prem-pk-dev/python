@@ -1,0 +1,11 @@
+{
+  "name": "python-scraper-dashboard-worker",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test *.test.mjs"
+  },
+  "dependencies": {
+    "@cloudflare/playwright": "*"
+  }
+}
