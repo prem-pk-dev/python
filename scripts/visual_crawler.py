@@ -992,6 +992,18 @@ async def main():
                                 ui_status = audit_ui_status(checks, device)
                                 await capture_screenshot(client, crawl_id, page, url, page_number, device, mode, ui_status)
                             await capture_annotated_viewport(client, crawl_id, page, url, page_number, device)
+                        try:
+                            from file_audit import discover_file_inputs, discover_processing_controls
+                            file_inputs = await discover_file_inputs(page)
+                            file_controls = await discover_processing_controls(page)
+                            checks["file_audit"] = {
+                                "status": "NOT_TESTED",
+                                "reason": "Discovery only; approved workflow contract required",
+                                "inputs": file_inputs, "controls": file_controls,
+                                "observed_url": page.url,
+                            }
+                        except Exception as exc:
+                            checks["file_audit"] = {"status": "BLOCKED", "reason": str(exc)[:200]}
                         # The full per-URL, per-state payload is retained only in this live browser session.
                         # Interleave one sitemap candidate before this page's links so a
                         # large navigation list cannot starve sitemap discovery.
