@@ -777,10 +777,21 @@ async function startLiveCrawl(){
   const d=await api('/api/crawl/start',{method:'POST',body:JSON.stringify({url:$('crawlUrl').value,max_pages:Number($('crawlPages').value),devices:$('crawlDevices').value,screenshot_mode:$('crawlCapture').value})});activeWorkflowRunId=d.workflow_run_id||null;$('stopCrawlBtn').disabled=!activeWorkflowRunId;crawlStartedAt=Date.now();if(crawlTimer)clearInterval(crawlTimer);crawlTimer=setInterval(()=>{const elapsed=Math.floor((Date.now()-crawlStartedAt)/1000),eta=liveDone?Math.max(0,Math.round(elapsed/liveDone*(livePageTotal-liveDone))):null;$('crawlElapsed').textContent='Elapsed '+elapsed+'s · ETA '+(eta===null?'—':eta+'s')},1000);
   activeCrawlId=d.crawl_id;
   const socketUrl=d.ws_url+'?token='+encodeURIComponent(d.ws_token);activeCrawlSocket=new WebSocket(socketUrl);
-  activeCrawlSocket.onopen=()=>addCrawlLog('Connected to in-memory CrawlSessionHub relay.','success');
-  activeCrawlSocket.onmessage=message=>{try{receiveCrawlEvent(JSON.parse(message.data))}catch(e){addCrawlLog('Invalid stream message: '+e.message,'error')}};
+  const sessionSocket=activeCrawlSocket;
+  let lastStreamActivity=Date.now();
+  const watchdog=setInterval(()=>{
+    if(activeCrawlSocket!==sessionSocket){clearInterval(watchdog);return}
+    if(Date.now()-lastStreamActivity>180000){
+      clearInterval(watchdog);
+      $('crawlStatus').textContent='Live stream timed out. Results are incomplete; remote execution may still be running.';
+      addCrawlLog('No stream events for 3 minutes.','warn');
+      sessionSocket.close(4000,'stream idle');
+    }
+  },5000);
+  activeCrawlSocket.onopen=()=>{lastStreamActivity=Date.now();addCrawlLog('Connected to in-memory CrawlSessionHub relay.','success')};
+  activeCrawlSocket.onmessage=message=>{if(activeCrawlSocket!==sessionSocket)return;lastStreamActivity=Date.now();try{receiveCrawlEvent(JSON.parse(message.data))}catch(e){addCrawlLog('Invalid stream message: '+e.message,'error')}};
   activeCrawlSocket.onerror=()=>addCrawlLog('Live WebSocket connection error.','error');
-  activeCrawlSocket.onclose=()=>{if(activeCrawlSocket!==null){activeCrawlSocket=null;addCrawlLog('Live connection closed.','warn');$('crawlBtn').disabled=false}};
+  activeCrawlSocket.onclose=()=>{clearInterval(watchdog);if(activeCrawlSocket===sessionSocket){activeCrawlSocket=null;if(crawlTimer){clearInterval(crawlTimer);crawlTimer=null}addCrawlLog('Live connection closed; audit completion is not confirmed.','warn');$('crawlBtn').disabled=false}};
   $('crawlStatus').textContent='Crawl '+d.crawl_id+' dispatched. Connecting to live browser…';
  }catch(e){$('crawlStatus').textContent=e.message;addCrawlLog('Could not start crawl: '+e.message,'error');b.disabled=false}
 }
