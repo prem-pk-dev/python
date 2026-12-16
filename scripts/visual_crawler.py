@@ -1024,8 +1024,24 @@ async def main():
                                 if page.url != url:
                                     result = {"status": "BLOCKED", "reason": "Current page differs from approved URL"}
                                 else:
+                                    async def file_evidence(stage):
+                                        try:
+                                            raw = await page.screenshot(type="jpeg", quality=60, timeout=10000)
+                                            image = compact_image(raw)
+                                            await emit(client, crawl_id, "screenshot", url=url, page=page_number,
+                                                       device=selected[-1], mode="file_" + stage,
+                                                       filename=f"page{page_number}-file-{stage}.jpg",
+                                                       mime="image/jpeg", image=base64.b64encode(image).decode("ascii"),
+                                                       ui_status="NEEDS_REVIEW")
+                                            return True
+                                        except Exception:
+                                            return False
+                                    before = await file_evidence("before")
                                     result = await run_file_workflow(page, file_contracts[url],
                                                                      authorized=args.authorize_file_tests)
+                                    after = await file_evidence("after")
+                                    result["evidence_capture"] = {"before": before, "after": after}
+
                                 checks["file_audit"]["workflow"] = result
                             except Exception as exc:
                                 checks["file_audit"]["workflow"] = {"status": "BLOCKED", "reason": str(exc)[:200]}
