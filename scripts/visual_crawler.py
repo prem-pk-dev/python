@@ -471,6 +471,46 @@ async def dismiss_native_dialog(dialog):
         pass
 
 
+async def capture_annotated_viewport(client, crawl_id, page, url, page_number, device):
+    """Capture fresh geometry and a separate annotated viewport image."""
+    try:
+        from visual_annotations import annotate_viewport
+        geometry = await page.evaluate("""() => {
+            const candidates = [];
+            for (const el of document.querySelectorAll('button,a[href],input,[role="button"],h1,h2,h3')) {
+                const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+                if (!r.width || !r.height || r.bottom <= 0 || r.top >= innerHeight ||
+                    r.right <= 0 || r.left >= innerWidth || s.visibility === 'hidden') continue;
+                const bounds = {x:r.left,y:r.top,width:r.width,height:r.height};
+                if (r.left < -2 || r.right > innerWidth+2)
+                    candidates.push({kind:'viewport_overflow_elements',bounds});
+                if (innerWidth <= 768 && el.matches('button,a[href],input,[role="button"]') &&
+                    (r.width < 24 || r.height < 24))
+                    candidates.push({kind:'small_touch_targets',bounds});
+                if (['hidden','clip'].includes(s.overflowX) && el.scrollWidth > el.clientWidth+2)
+                    candidates.push({kind:'text_clipping',bounds});
+                if (candidates.length >= 30) break;
+            }
+            return {width:innerWidth,height:innerHeight,candidates:candidates.slice(0,30)};
+        }""")
+        if not geometry["candidates"]:
+            return
+        raw = await page.screenshot(type="png", full_page=False, timeout=15000)
+        annotated, markers = annotate_viewport(raw, geometry["candidates"], geometry["width"], geometry["height"])
+        if not markers:
+            return
+        image = compact_image(annotated, max_height=2400)
+        await emit(client, crawl_id, "screenshot", url=url, page=page_number,
+                   device=device, mode="annotated_viewport", mime="image/jpeg",
+                   filename=f"page{page_number}-{device.lower()}-annotated.jpg",
+                   image=base64.b64encode(image).decode("ascii"),
+                   ui_status="NEEDS_REVIEW", annotation_markers=markers,
+                   annotation_coordinate_space="original viewport screenshot before compression")
+    except Exception as exc:
+        await emit(client, crawl_id, "log", level="warning",
+                   message=f"Annotation capture skipped: {str(exc)[:150]}", url=url, page=page_number)
+
+
 async def capture_screenshot(client, crawl_id, page, url, page_number, device, mode, ui_status):
     try:
         raw = await page.screenshot(
@@ -951,6 +991,7 @@ async def main():
                                 await emit(client, crawl_id, "capturing", url=url, page=page_number, total=limit, device=device, mode=mode, message=f"Capturing {device} {mode}")
                                 ui_status = audit_ui_status(checks, device)
                                 await capture_screenshot(client, crawl_id, page, url, page_number, device, mode, ui_status)
+                            await capture_annotated_viewport(client, crawl_id, page, url, page_number, device)
                         # The full per-URL, per-state payload is retained only in this live browser session.
                         # Interleave one sitemap candidate before this page's links so a
                         # large navigation list cannot starve sitemap discovery.
