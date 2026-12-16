@@ -562,6 +562,30 @@ async def collect_full_page_audit(
                     });
                 }
             }
+            const textClipping = [];
+            const smallTargets = [];
+            const overflowElements = [];
+            for (const el of candidates) {
+                const r = rectOf(el), style = getComputedStyle(el);
+                const label = (el.getAttribute('aria-label') || el.innerText || '').trim().slice(0,100);
+                const item = {element: el.tagName.toLowerCase(), label,
+                    bounds: {x: Math.round(r.left), y: Math.round(r.top),
+                             width: Math.round(r.width), height: Math.round(r.height)}};
+                if (textClipping.length < 25 && label &&
+                    ((['hidden','clip'].includes(style.overflowX) && el.scrollWidth > el.clientWidth + 2) ||
+                     (['hidden','clip'].includes(style.overflowY) && el.scrollHeight > el.clientHeight + 2))) {
+                    textClipping.push({...item, intentional_ellipsis: style.textOverflow === 'ellipsis',
+                        status: 'NEEDS_REVIEW'});
+                }
+                if (smallTargets.length < 25 && innerWidth <= 768 &&
+                    el.matches('button,a[href],[role="button"],[role="tab"],input') &&
+                    (r.width < 24 || r.height < 24)) {
+                    smallTargets.push({...item, status: 'NEEDS_REVIEW'});
+                }
+                if (overflowElements.length < 25 && (r.left < -2 || r.right > innerWidth + 2)) {
+                    overflowElements.push({...item, status: 'NEEDS_REVIEW'});
+                }
+            }
             const title=document.querySelector('title')?.textContent?.trim() || '';
             const description=document.querySelector('meta[name="description"]')?.content?.trim() || '';
             const headings=[...document.querySelectorAll('h1')].map(h=>h.innerText.trim()).filter(Boolean);
@@ -574,6 +598,11 @@ async def collect_full_page_audit(
                 broken_image_urls: brokenImages.slice(0,50).map(img=>img.currentSrc || img.src || ''),
                 layout_warnings: {
                     clipped: clippingWarnings,
+                    text_clipping: textClipping,
+                    small_touch_targets: smallTargets,
+                    viewport_overflow_elements: overflowElements,
+                    sample_limit: 100,
+                    sampled_elements: candidates.length,
                     overlapping: overlapWarnings,
                     clipped_count: clippingWarnings.length,
                     overlapping_count: overlapWarnings.length
