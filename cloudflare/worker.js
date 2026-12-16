@@ -1001,14 +1001,30 @@ export class CrawlSessionHub {
   const url=new URL(request.url);
   if(url.pathname.endsWith("/ws")&&request.method==="GET"){
    const pair=new WebSocketPair();const client=pair[0],server=pair[1];
+   if(this.state.getWebSockets().length>=4)return new Response("session connection limit",{status:429});
    this.state.acceptWebSocket(server);
    server.send(JSON.stringify({type:"connected",timestamp:Date.now(),message:"Connected to volatile in-memory relay."}));
    return new Response(null,{status:101,webSocket:client});
   }
   if(url.pathname==="/ingest"&&request.method==="POST"){
-   const raw=await request.text();if(new TextEncoder().encode(raw).length>950000)return new Response("too large",{status:413});
+   const limit=950000;
+   const declared=Number(request.headers.get("Content-Length")||0);
+   if(declared>limit)return new Response("too large",{status:413});
+   if(!request.body)return new Response("missing body",{status:400});
+   const reader=request.body.getReader();const decoder=new TextDecoder("utf-8",{fatal:true});
+   let raw="",size=0;
+   try{
+    while(true){const {done,value}=await reader.read();if(done)break;
+     size+=value.byteLength;if(size>limit){await reader.cancel();return new Response("too large",{status:413});}
+     raw+=decoder.decode(value,{stream:true});
+    }
+    raw+=decoder.decode();
+   }catch{return new Response("invalid body",{status:400});}
+   finally{reader.releaseLock();}
+
    const clients=this.state.getWebSockets();if(!clients.length)return new Response("no connected clients; event discarded",{status:202});
    let event;try{event=JSON.parse(raw)}catch{return new Response("invalid JSON",{status:400})}
+   if(!event||typeof event!=="object"||Array.isArray(event))return new Response("invalid event",{status:400});
    const message=JSON.stringify(event);
    for(const ws of clients){try{ws.send(message)}catch{try{ws.close(1011,"relay send failed")}catch{}}}
    return new Response("relayed",{status:202});
