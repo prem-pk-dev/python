@@ -1,0 +1,26 @@
+import {runWorkerBrowserAudit} from './browser-run-execution.mjs';
+import {explorePages} from './browser-explorer.mjs';
+import {captureResponsiveEvidence} from './browser-evidence.mjs';
+import {discoverInteractiveControls} from './browser-interactions.mjs';
+
+export async function runAuditPipeline(env,{target,authorized=false,signal,budget,maxPages=10,devices=['Desktop'],mode='viewport',emit}={}){
+ if(typeof emit!=='function')throw Error('Evidence sink required');
+ return runWorkerBrowserAudit(env,{target,authorized,signal,budget,audit:async(session,{signal:activeSignal})=>{
+  const page=await session.context.newPage();
+  let evidenceIncomplete=false;
+  try{
+   const exploration=await explorePages({page,target,maxPages,signal:activeSignal,networkPolicyVerified:true,emit:async event=>{
+    await emit(event);
+    if(event.status!=='OBSERVED'||activeSignal.aborted)return;
+    try{
+     const controls=await discoverInteractiveControls(page);
+     await emit({type:'control_inventory',url:page.url(),controls,functionalStatus:'NOT_TESTED'});
+     const evidence=await captureResponsiveEvidence(page,{devices,mode,signal:activeSignal,emit});
+     if(evidence.status!=='OBSERVED')evidenceIncomplete=true;
+     await emit({type:'responsive_observation',url:page.url(),...evidence});
+    }catch{evidenceIncomplete=true;await emit({type:'evidence_error',status:'INCOMPLETE',url:page.url()})}
+   }});
+   return {...exploration,status:evidenceIncomplete?'INCOMPLETE':exploration.status,functionalStatus:'NOT_TESTED'};
+  }finally{await page.close()}
+ }});
+}
