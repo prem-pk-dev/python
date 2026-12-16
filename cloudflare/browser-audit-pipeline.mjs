@@ -1,3 +1,4 @@
+import {discoverDynamicControls} from './browser-dynamic-discovery.mjs';
 import {recoverDiscovery} from './browser-recovery.mjs';
 import {verifyWithEvidence} from './browser-functional-evidence.mjs';
 import {runWorkerBrowserAudit} from './browser-run-execution.mjs';
@@ -21,6 +22,9 @@ export async function runAuditPipeline(env,{target,authorized=false,signal,budge
      const controls=discovery.value??[];
      await emit({type:'discovery_recovery',url:page.url(),status:discovery.status,attempts:discovery.attempts});
      await emit({type:'control_inventory',url:page.url(),controls,functionalStatus:'NOT_TESTED'});
+     const dynamic=await recoverDiscovery(()=>discoverDynamicControls(page,{signal:activeSignal}),{signal:activeSignal});
+     if(dynamic.status!=='OBSERVED'||dynamic.value?.status!=='OBSERVED')evidenceIncomplete=true;
+     await emit({type:'dynamic_inventory',url:page.url(),status:dynamic.value?.status??dynamic.status,snapshots:dynamic.value?.snapshots??[],functionalStatus:'NOT_TESTED'});
      if(authorizeUiTests===true){
       const currentUrl=page.url();
       for(const contract of uiContracts.filter(c=>c?.url===currentUrl)){
@@ -29,6 +33,10 @@ export async function runAuditPipeline(env,{target,authorized=false,signal,budge
        await emit({type:'functional_result',url:currentUrl,selector:contract.selector,...result});
        if(result.status==='INCOMPLETE'||result.status==='BLOCKED')evidenceIncomplete=true;
        if(result.status!=='PASS')break;
+       if(activeSignal.aborted||page.url()!==currentUrl){evidenceIncomplete=true;break}
+       const refreshed=await recoverDiscovery(()=>discoverInteractiveControls(page),{signal:activeSignal});
+       if(refreshed.status!=='OBSERVED')evidenceIncomplete=true;
+       await emit({type:'post_interaction_inventory',url:currentUrl,status:refreshed.status,controls:refreshed.value??[],functionalStatus:'NOT_TESTED'});
       }
      }
      const evidence=await captureResponsiveEvidence(page,{devices,mode,signal:activeSignal,emit});
