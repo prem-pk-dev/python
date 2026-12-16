@@ -167,7 +167,7 @@ async def processing_baseline(page, success_selector):
     return await page.locator(success_selector).first.is_visible()
 
 
-async def verify_download(page, selector, *, authorized=False, expected_origin=None):
+async def verify_download(page, selector, *, authorized=False, expected_origin=None, expected_format=None, expected_dimensions=None):
     """Verify an explicitly configured download, without opening or executing it."""
     import hashlib
     from urllib.parse import urlsplit
@@ -199,7 +199,7 @@ async def verify_download(page, selector, *, authorized=False, expected_origin=N
                 digest.update(chunk)
         return {"status":"PASS","scope":"download completed and nonempty",
                 "filename":download.suggested_filename,"bytes":size,
-                "sha256":digest.hexdigest(),"format_integrity":"NOT_TESTED",
+                "sha256":digest.hexdigest(),"format_integrity":inspect_output(path, expected_format, expected_dimensions),
                 "content_correctness":"NOT_TESTED"}
     except Exception as exc:
         return {"status":"NOT_TESTED","reason":str(exc)[:200]}
@@ -211,3 +211,54 @@ async def verify_download(page, selector, *, authorized=False, expected_origin=N
                 await asyncio.wait_for(download.delete(), timeout=5)
             except Exception:
                 pass
+
+
+def inspect_output(path, expected_format=None, expected_dimensions=None):
+    """Bounded structural checks; never execute downloaded content."""
+    import warnings
+    if not expected_format:
+        return {"status":"NOT_TESTED","reason":"Expected format not configured"}
+    kind = expected_format.lower().lstrip(".")
+    if kind == "jpg":
+        kind = "jpeg"
+    if kind not in {"png","jpeg","webp","wav","txt","csv"}:
+        return {"status":"NOT_TESTED","reason":"No structural validator for requested format"}
+    try:
+        if not 0 < path.stat().st_size <= 20*1024*1024:
+            return {"status":"BLOCKED","reason":"Inspection size limit"}
+        if kind in {"png","jpeg","webp"}:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", Image.DecompressionBombWarning)
+                with Image.open(path) as image:
+                    actual = image.format.lower()
+                    dimensions = list(image.size)
+                    if actual != kind:
+                        return {"status":"FAIL","reason":"Format mismatch","actual":actual}
+                    if image.width*image.height > 16000000:
+                        return {"status":"BLOCKED","reason":"Decoded pixel limit"}
+                    image.verify()
+                with Image.open(path) as image:
+                    image.load()
+            if expected_dimensions is not None and dimensions != list(expected_dimensions):
+                return {"status":"FAIL","reason":"Dimension mismatch","actual_dimensions":dimensions}
+            return {"status":"PASS","format":actual,"dimensions":dimensions,"scope":"image decoding"}
+        if kind == "wav":
+            import wave
+            with wave.open(str(path),"rb") as audio:
+                frames = audio.getnframes()
+                expected = frames*audio.getnchannels()*audio.getsampwidth()
+                if not 0 < expected <= 20*1024*1024:
+                    return {"status":"BLOCKED","reason":"Decoded audio size limit"}
+                if len(audio.readframes(frames)) != expected:
+                    return {"status":"FAIL","reason":"Truncated PCM data"}
+                return {"status":"PASS","scope":"PCM WAV structure","duration_seconds":frames/audio.getframerate()}
+        with path.open("r",encoding="utf-8-sig",newline="") as stream:
+            if kind == "csv":
+                rows = 0
+                for row in csv.reader(stream,strict=True):
+                    rows += 1
+                return {"status":"PASS" if rows else "FAIL","scope":"CSV parsing only","rows":rows}
+            value = stream.read()
+            return {"status":"PASS" if value and "\x00" not in value else "FAIL","scope":"UTF-8 text decoding"}
+    except Exception as exc:
+        return {"status":"FAIL","reason":str(exc)[:200]}
