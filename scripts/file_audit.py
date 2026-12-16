@@ -93,3 +93,40 @@ def select_fixture(accept):
                for alias in aliases):
             return kind
     return None
+
+
+async def upload_sample(page, selector, *, authorized=False, expected_origin=None):
+    """Explicitly authorized single-input test; selecting a file can trigger a network upload."""
+    from urllib.parse import urlsplit
+    def origin(url):
+        p = urlsplit(url)
+        return (p.scheme, p.hostname, p.port or (443 if p.scheme == "https" else 80))
+    if not authorized or not expected_origin:
+        return {"status":"BLOCKED","reason":"Explicit upload authorization and origin required"}
+    if origin(page.url) != origin(expected_origin):
+        return {"status":"BLOCKED","reason":"Unexpected page origin"}
+    try:
+        control = page.locator(selector)
+        if await control.count() != 1:
+            return {"status":"NOT_TESTED","reason":"Selector must identify exactly one input"}
+        info = await control.evaluate("""el => ({file:el.matches('input[type=file]'),
+            disabled:el.disabled, accept:el.accept})""")
+        if not info["file"] or info["disabled"]:
+            return {"status":"BLOCKED","reason":"Not an enabled file input"}
+        kind = select_fixture(info["accept"])
+        if kind is None:
+            return {"status":"NOT_TESTED","reason":"No compatible synthetic fixture"}
+        fixture = synthetic_fixture(kind)
+        if len(fixture["buffer"]) > 1024*1024:
+            return {"status":"BLOCKED","reason":"Fixture exceeds size limit"}
+        if origin(page.url) != origin(expected_origin):
+            return {"status":"BLOCKED","reason":"Page origin changed"}
+        await control.set_input_files(fixture, timeout=5000)
+        selected = await control.evaluate("""el => [...el.files].map(f => ({name:f.name,size:f.size}))""")
+        matched = any(f["name"] == fixture["name"] and f["size"] == len(fixture["buffer"]) for f in selected)
+        return {"status":"PASS" if matched else "NOT_TESTED",
+                "scope":"local file selection only", "fixture":fixture["name"],
+                "bytes":len(fixture["buffer"]), "processing_status":"NOT_TESTED",
+                "reason":"File selection observed" if matched else "Input may have been reset by application"}
+    except Exception as exc:
+        return {"status":"BLOCKED","reason":str(exc)[:200],"processing_status":"NOT_TESTED"}
